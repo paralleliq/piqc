@@ -21,6 +21,30 @@ from piqc.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+
+def _selector_matches(selector: dict[str, Any], labels: dict[str, str]) -> bool:
+    """Kubernetes label selector semantics: every matchLabels pair and every
+    matchExpressions requirement (In, NotIn, Exists, DoesNotExist) must hold."""
+    if any(labels.get(k) != v for k, v in (selector.get("matchLabels") or {}).items()):
+        return False
+    for expr in selector.get("matchExpressions") or []:
+        key, op = expr.get("key"), expr.get("operator")
+        values = expr.get("values") or []
+        if op == "In":
+            ok = key in labels and labels[key] in values
+        elif op == "NotIn":
+            ok = key not in labels or labels[key] not in values
+        elif op == "Exists":
+            ok = key in labels
+        elif op == "DoesNotExist":
+            ok = key not in labels
+        else:
+            ok = False
+        if not ok:
+            return False
+    return True
+
+
 _INFRA_LABELS: dict[str, str] = {
     "dcgm_exporter": "DCGM exporter",
     "nvidia_device_plugin": "NVIDIA device plugin",
@@ -40,14 +64,15 @@ class CoverageAnalyzer:
 
     def analyze(
         self,
-        infra_pod_counts: dict[str, int],
+        infra_pod_nodes: dict[str, set[str]],
         modelspecs: list[ModelSpec],
         total_nodes: int,
     ) -> CoverageReport:
         """
         Args:
-            infra_pod_counts: category -> pod count, gathered during the
-                normal per-namespace pod scan (see orchestrator._scan_namespace).
+            infra_pod_nodes: category -> names of the nodes its pods run on,
+                gathered during the normal per-namespace pod scan (see
+                orchestrator._scan_namespace).
             modelspecs: ModelSpecs already produced by this scan.
             total_nodes: Total node count, for "N/M nodes covered" detail.
 
@@ -56,19 +81,21 @@ class CoverageAnalyzer:
             observability layers.
         """
         return CoverageReport(
-            gpu_hardware=self._gpu_hardware_layer(infra_pod_counts, total_nodes),
+            gpu_hardware=self._gpu_hardware_layer(infra_pod_nodes, total_nodes),
             serving_framework=self._serving_framework_layer(modelspecs),
             observability=self._observability_layer(modelspecs),
         )
 
     def _gpu_hardware_layer(
         self,
-        infra_pod_counts: dict[str, int],
+        infra_pod_nodes: dict[str, set[str]],
         total_nodes: int,
     ) -> list[CoverageCheck]:
         checks: list[CoverageCheck] = []
         for category, label in _INFRA_LABELS.items():
-            count = infra_pod_counts.get(category, 0)
+            # Distinct nodes, not pods: a node can run more than one pod of
+            # the same category (e.g. device plugin plus its MPS daemon).
+            count = len(infra_pod_nodes.get(category, set()))
             if count == 0:
                 checks.append(
                     CoverageCheck(
@@ -176,18 +203,19 @@ class CoverageAnalyzer:
             return []
 
         service_monitors = self.k8s_client.list_service_monitors()
+        # An empty selector is skipped, not treated as "matches everything".
         selectors = [
-            match_labels
+            selector
             for sm in service_monitors
-            if (match_labels := sm.get("spec", {}).get("selector", {}).get("matchLabels", {}))
+            if (selector := sm.get("spec", {}).get("selector") or {})
+            and (selector.get("matchLabels") or selector.get("matchExpressions"))
         ]
 
         scraped = sum(
             1
             for spec in vllm_specs
             if any(
-                all((spec.metadata.labels or {}).get(k) == v for k, v in selector.items())
-                for selector in selectors
+                _selector_matches(selector, spec.metadata.labels or {}) for selector in selectors
             )
         )
 

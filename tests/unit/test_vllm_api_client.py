@@ -375,6 +375,62 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 
         assert metrics.throughput.generation_tokens_per_second == 0.0
         assert metrics.latency.ttft_p95 == 0.095  # no window, lifetime fallback
+    def _populate(self, text: str) -> VLLMRuntimeMetrics:
+        client = VLLMAPIClient("http://localhost:8000")
+        metrics = VLLMRuntimeMetrics()
+        client._populate_metrics(metrics, PrometheusMetricsParser().parse(text))
+        return metrics
+
+    def test_kv_cache_usage_new_name(self) -> None:
+        """Newer vLLM exposes kv_cache_usage_perc instead of gpu_cache_usage_perc (#26)."""
+        metrics = self._populate("""
+# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.26
+""")
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.26)
+
+    def test_kv_cache_usage_old_name(self) -> None:
+        metrics = self._populate("""
+# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name="m"} 0.45
+""")
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.45)
+
+    def test_prefix_cache_counters_total_suffix(self) -> None:
+        """Counters are published with a _total suffix; hit rate is derived from them (#27)."""
+        metrics = self._populate("""
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="0",model_name="m"} 29431.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="0",model_name="m"} 26336.0
+""")
+        assert metrics.cache.prefix_cache_queries == 29431
+        assert metrics.cache.prefix_cache_hits == 26336
+        assert metrics.cache.prefix_cache_hit_rate == pytest.approx(26336 / 29431)
+
+    def test_prefix_cache_counters_old_names(self) -> None:
+        metrics = self._populate("""
+vllm:prefix_cache_queries{model_name="m"} 200
+vllm:prefix_cache_hits{model_name="m"} 50
+""")
+        assert metrics.cache.prefix_cache_queries == 200
+        assert metrics.cache.prefix_cache_hits == 50
+        assert metrics.cache.prefix_cache_hit_rate == pytest.approx(0.25)
+
+    def test_prefix_cache_hit_rate_gauge_preferred(self) -> None:
+        metrics = self._populate("""
+vllm:cpu_prefix_cache_hit_rate 0.7
+vllm:prefix_cache_queries_total 100
+vllm:prefix_cache_hits_total 10
+""")
+        assert metrics.cache.prefix_cache_hit_rate == pytest.approx(0.7)
+
+    def test_prefix_cache_no_queries(self) -> None:
+        metrics = self._populate("vllm:prefix_cache_queries_total 0\n")
+        assert metrics.cache.prefix_cache_hit_rate == 0.0
 
     @patch.object(VLLMAPIClient, "get_health")
     def test_get_runtime_metrics_unavailable(self, mock_health: Mock) -> None:
@@ -428,3 +484,88 @@ class TestDiscoverVLLMService:
 
         result = discover_vllm_service(mock_client, "default", "vllm-pod")
         assert result[0] == "http://10.0.0.1:8080"
+
+
+class TestVLLMAPIKey:
+    """vLLM servers started with --api-key (issue #32)."""
+
+    METRICS = (
+        '# HELP vllm:num_requests_running Number of running requests\n'
+        'vllm:num_requests_running{engine="0",model_name="Qwen/Qwen3-8B"} 3.0\n'
+    )
+
+    def test_model_name_from_metrics(self) -> None:
+        from piqc.collectors.vllm_api_client import model_name_from_metrics
+
+        assert model_name_from_metrics(self.METRICS) == "Qwen/Qwen3-8B"
+        assert model_name_from_metrics("vllm_num_requests_running 5\n") is None
+        assert model_name_from_metrics("") is None
+
+    @patch("requests.get")
+    def test_api_key_sent_as_bearer(self, mock_get: Mock) -> None:
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {"data": [{"id": "m"}]}
+        client = VLLMAPIClient("http://localhost:8000", api_key="secret-key")
+        assert client.get_models() == [{"id": "m"}]
+        assert mock_get.call_args.kwargs["headers"] == {"Authorization": "Bearer secret-key"}
+
+    @patch("requests.get")
+    def test_api_key_from_env(self, mock_get: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PIQC_VLLM_API_KEY", "env-key")
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {"data": []}
+        VLLMAPIClient("http://localhost:8000").get_models()
+        assert mock_get.call_args.kwargs["headers"] == {"Authorization": "Bearer env-key"}
+
+    @patch("requests.get")
+    def test_no_api_key_no_header(self, mock_get: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("PIQC_VLLM_API_KEY", raising=False)
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {"data": []}
+        VLLMAPIClient("http://localhost:8000").get_models()
+        assert mock_get.call_args.kwargs["headers"] is None
+
+    @patch("requests.get")
+    def test_401_returns_empty_without_warning(self, mock_get: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("PIQC_VLLM_API_KEY", raising=False)
+        mock_get.return_value.status_code = 401
+        with patch("piqc.collectors.vllm_api_client.logger") as mock_logger:
+            assert VLLMAPIClient("http://localhost:8000").get_models() == []
+        mock_logger.warning.assert_not_called()
+        mock_get.return_value.raise_for_status.assert_not_called()
+
+    @patch("requests.get")
+    def test_api_key_never_logged(self, mock_get: Mock) -> None:
+        mock_get.side_effect = requests_exc("boom Bearer secret-key")
+        with patch("piqc.collectors.vllm_api_client.logger") as mock_logger:
+            assert VLLMAPIClient("http://x", api_key="secret-key").get_models() == []
+        logged = " ".join(
+            str(c) for m in (mock_logger.debug, mock_logger.warning) for c in m.call_args_list
+        )
+        assert "secret-key" not in logged
+
+    @patch.object(VLLMAPIClient, "get_health", return_value=True)
+    @patch.object(VLLMAPIClient, "get_models", return_value=[])
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_runtime_metrics_model_from_metrics_labels(
+        self, mock_metrics: Mock, _models: Mock, _health: Mock
+    ) -> None:
+        mock_metrics.return_value = self.METRICS
+        metrics = VLLMAPIClient("http://localhost:8000", scrape_interval=0).get_runtime_metrics()
+        assert metrics.loaded_model == "Qwen/Qwen3-8B"
+
+    @patch.object(VLLMAPIClient, "get_health", return_value=True)
+    @patch.object(VLLMAPIClient, "get_models", return_value=[{"id": "from-api"}])
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_runtime_metrics_prefers_v1_models(
+        self, mock_metrics: Mock, _models: Mock, _health: Mock
+    ) -> None:
+        mock_metrics.return_value = self.METRICS
+        metrics = VLLMAPIClient("http://localhost:8000", scrape_interval=0).get_runtime_metrics()
+        assert metrics.loaded_model == "from-api"
+
+
+def requests_exc(msg: str) -> Exception:
+    import requests
+
+    return requests.exceptions.ConnectionError(msg)

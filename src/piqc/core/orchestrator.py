@@ -113,6 +113,24 @@ class WorkloadPlacement:
     node_gpu_count: Optional[int]  # None if no pod's node could be resolved
 
 
+def _uses_gpu_without_request(pod) -> bool:
+    """True if a pod uses the GPU through the NVIDIA runtime without an
+    nvidia.com/gpu request: runtimeClassName nvidia, or NVIDIA_VISIBLE_DEVICES
+    set in the pod spec. GPU infrastructure daemons (device plugin,
+    dcgm-exporter, ...) are not counted.
+    """
+    spec = pod.spec
+    if not spec or classify_infra_pod(pod):
+        return False
+    if "nvidia" in (spec.runtime_class_name or "").lower():
+        return True
+    for container in spec.containers or []:
+        for env in container.env or []:
+            if env.name == "NVIDIA_VISIBLE_DEVICES" and (env.value or "").lower() not in ("", "void", "none"):
+                return True
+    return False
+
+
 class ScanResult:
     """Results from a scan operation."""
 
@@ -132,7 +150,9 @@ class ScanResult:
         # is computed before that conversion and looked back up by identity
         # once PIQCGenerator needs it per ModelSpec.
         self.workload_placements: dict[str, WorkloadPlacement] = {}
-        self.infra_pod_counts: dict[str, int] = {}
+        # category -> names of the nodes its pods run on (distinct nodes,
+        # not pods: two device plugin pods on one node is still one node).
+        self.infra_pod_nodes: dict[str, set[str]] = {}
         self.coverage: Optional[CoverageReport] = None
         self.cloud_provider: Optional[str] = None
     
@@ -332,7 +352,7 @@ class ScanOrchestrator:
             try:
                 total_nodes = len(self.k8s_client.list_nodes())
                 result.coverage = self.coverage_analyzer.analyze(
-                    infra_pod_counts=result.infra_pod_counts,
+                    infra_pod_nodes=result.infra_pod_nodes,
                     modelspecs=result.modelspecs,
                     total_nodes=total_nodes,
                 )
@@ -378,9 +398,10 @@ class ScanOrchestrator:
                 # here or it's gone.
                 category = classify_infra_pod(pod)
                 if category:
-                    result.infra_pod_counts[category] = (
-                        result.infra_pod_counts.get(category, 0) + 1
+                    node = (pod.spec.node_name if pod.spec else None) or (
+                        pod.metadata.name if pod.metadata else None
                     )
+                    result.infra_pod_nodes.setdefault(category, set()).add(node or "")
 
             deployment = self.discovery.analyze_pod(pod)
             if deployment:
@@ -762,7 +783,7 @@ class ScanOrchestrator:
                 index=m.gpu_index,
                 type=m.gpu_model,
                 memory_total=m.to_memory_str(m.memory_total_mb),
-                memory_used=m.to_memory_str(m.memory_used_mb) if m.memory_used_mb is not None else None,
+                memory_used=m.to_memory_str(m.memory_used_mb),
                 utilization=m.utilization_percent,
                 temperature=m.temperature_celsius,
                 power_draw=m.power_draw_watts,
@@ -863,10 +884,18 @@ class ScanOrchestrator:
         except Exception:
             all_pods = []
 
+        # Nodes running a pod that reaches the GPU through the NVIDIA runtime
+        # without requesting nvidia.com/gpu (e.g. vLLM pods sharing one GPU
+        # via --gpu-memory-utilization). The GPU is in use, so never report
+        # these nodes as unallocated.
+        shared_gpu_nodes: set[str] = set()
+
         for pod in all_pods:
             node_name = pod.spec.node_name if pod.spec else None
             if not node_name:
                 continue
+            if _uses_gpu_without_request(pod):
+                shared_gpu_nodes.add(node_name)
             for container in (pod.spec.containers or []):
                 if not container.resources or not container.resources.requests:
                     continue
@@ -889,6 +918,8 @@ class ScanOrchestrator:
                 continue
 
             node_name = node.metadata.name
+            if node_name in shared_gpu_nodes:
+                continue
             allocated = allocated_per_node.get(node_name, 0)
             free = total_gpus - allocated
 

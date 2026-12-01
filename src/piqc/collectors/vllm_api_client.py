@@ -5,6 +5,7 @@ Collects dynamic runtime data from vLLM inference servers via their
 OpenAI-compatible API and Prometheus metrics endpoints.
 """
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,23 @@ from piqc.utils.logger import get_logger
 
 
 logger = get_logger(__name__)
+
+# Optional vLLM API key (vLLM --api-key). Only /v1/* routes need it; /health
+# and /metrics stay open, so the model name can also come from /metrics labels.
+API_KEY_ENV = "PIQC_VLLM_API_KEY"
+
+_MODEL_NAME_LABEL = re.compile(r'^vllm[:_][^{\s]*\{[^}]*\bmodel_name="([^"]+)"', re.MULTILINE)
+
+
+def model_name_from_metrics(metrics_text: str) -> Optional[str]:
+    """Return the first model_name label on a vllm metric, or None."""
+    match = _MODEL_NAME_LABEL.search(metrics_text or "")
+    return match.group(1) if match else None
+
+
+def _redact(text: str, secret: Optional[str]) -> str:
+    """Strip a secret out of text before it is logged."""
+    return text.replace(secret, "***") if secret else text
 
 
 # =============================================================================
@@ -246,22 +264,24 @@ SCRAPE_INTERVAL_SECONDS = 5.0
 def _scrape_twice(
     client: Any,
     interval: float,
-) -> tuple[Optional[dict[str, Any]], dict[str, Any], Optional[float]]:
+) -> tuple[Optional[dict[str, Any]], dict[str, Any], Optional[float], str]:
     """Scrape /metrics, wait `interval` seconds, scrape again.
 
-    Returns (previous, current, elapsed_seconds). If the second scrape
+    Returns (previous, current, elapsed_seconds, raw text of current). If the second scrape
     fails, returns (None, first, None) so callers still get the gauges
     but leave rates and windowed percentiles unset.
     """
-    first = client._parser.parse(client.get_metrics_raw())
+    first_raw = client.get_metrics_raw()
+    first = client._parser.parse(first_raw)
     t0 = time.monotonic()
     time.sleep(interval)
     try:
-        second = client._parser.parse(client.get_metrics_raw())
+        second_raw = client.get_metrics_raw()
+        second = client._parser.parse(second_raw)
     except Exception as e:
         logger.warning(f"Second /metrics scrape failed, rates left unset: {e}")
-        return None, first, None
-    return first, second, time.monotonic() - t0
+        return None, first, None, first_raw
+    return first, second, time.monotonic() - t0, second_raw
 
 
 class KubectlExecVLLMClient:
@@ -361,8 +381,10 @@ class KubectlExecVLLMClient:
         try:
             data = json.loads(result)
             return data.get('data', [])
-        except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse models JSON: {e}")
+        except json.JSONDecodeError:
+            # Typically a 401 when vLLM runs with --api-key; the model name
+            # then comes from the /metrics labels instead.
+            logger.debug("/v1/models did not return JSON, will use /metrics labels")
             return []
     
     def get_metrics_raw(self) -> str:
@@ -391,7 +413,9 @@ class KubectlExecVLLMClient:
         
         # Parse Prometheus metrics
         try:
-            previous, parsed, elapsed = _scrape_twice(self, self.scrape_interval)
+            previous, parsed, elapsed, raw = _scrape_twice(self, self.scrape_interval)
+            if not metrics.loaded_model:
+                metrics.loaded_model = model_name_from_metrics(raw)
             self._populate_metrics(metrics, parsed, previous, elapsed)
         except Exception as e:
             logger.warning(f"Failed to get Prometheus metrics via kubectl exec: {e}")
@@ -431,6 +455,7 @@ class VLLMAPIClient:
         base_url: str,
         timeout: int = DEFAULT_TIMEOUT,
         scrape_interval: float = SCRAPE_INTERVAL_SECONDS,
+        api_key: Optional[str] = None,
     ) -> None:
         """
         Initialize the vLLM API client.
@@ -439,10 +464,13 @@ class VLLMAPIClient:
             base_url: Base URL of the vLLM server (e.g., "http://localhost:8000")
             timeout: Request timeout in seconds.
             scrape_interval: Seconds between the two /metrics scrapes.
+            api_key: vLLM API key for /v1/* routes. Defaults to the
+                PIQC_VLLM_API_KEY env var. Never logged.
         """
         self.base_url = base_url.rstrip('/')
         self.timeout = timeout
         self.scrape_interval = scrape_interval
+        self._api_key = api_key or os.environ.get(API_KEY_ENV) or None
         self._parser = PrometheusMetricsParser()
 
     def get_health(self) -> bool:
@@ -468,16 +496,23 @@ class VLLMAPIClient:
         Returns:
             List of model objects from /v1/models endpoint.
         """
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
         try:
             response = requests.get(
                 f"{self.base_url}{self.MODELS_ENDPOINT}",
                 timeout=self.timeout,
+                headers=headers,
             )
+            if response.status_code == 401:
+                logger.debug(
+                    "/v1/models returned 401 (vLLM --api-key); using /metrics labels for the model name"
+                )
+                return []
             response.raise_for_status()
             data = response.json()
             return data.get('data', [])
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Failed to get models: {e}")
+        except (requests.exceptions.RequestException, ValueError) as e:
+            logger.warning(f"Failed to get models: {_redact(str(e), self._api_key)}")
             return []
 
     def get_metrics_raw(self) -> str:
@@ -521,10 +556,12 @@ class VLLMAPIClient:
 
         # Parse Prometheus metrics
         try:
-            previous, parsed, elapsed = _scrape_twice(self, self.scrape_interval)
+            previous, parsed, elapsed, raw = _scrape_twice(self, self.scrape_interval)
+            if not metrics.loaded_model:
+                metrics.loaded_model = model_name_from_metrics(raw)
             self._populate_metrics(metrics, parsed, previous, elapsed)
         except Exception as e:
-            logger.warning(f"Failed to get Prometheus metrics: {e}")
+            logger.warning(f"Failed to get Prometheus metrics: {_redact(str(e), self._api_key)}")
 
         return metrics
 
@@ -633,16 +670,26 @@ class VLLMAPIClient:
             'vllm:request_success_total', 'vllm_request_success_total')))
 
         # Cache metrics
+        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first
         metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
+            'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
             'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc'))
         metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
             'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
         metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
             'vllm:cpu_prefix_cache_hit_rate', 'vllm_cpu_prefix_cache_hit_rate'))
+        # Counters are exposed with a _total suffix; the parser keeps names as-is
         metrics.cache.prefix_cache_queries = int(s(self._get(parsed,
+            'vllm:prefix_cache_queries_total', 'vllm_prefix_cache_queries_total',
             'vllm:prefix_cache_queries', 'vllm_prefix_cache_queries')))
         metrics.cache.prefix_cache_hits = int(s(self._get(parsed,
+            'vllm:prefix_cache_hits_total', 'vllm_prefix_cache_hits_total',
             'vllm:prefix_cache_hits', 'vllm_prefix_cache_hits')))
+        # Newer vLLM has no hit rate gauge, so derive it from the counters
+        if metrics.cache.prefix_cache_hit_rate == 0.0 and metrics.cache.prefix_cache_queries > 0:
+            metrics.cache.prefix_cache_hit_rate = (
+                metrics.cache.prefix_cache_hits / metrics.cache.prefix_cache_queries
+            )
 
         # Throughput metrics
         metrics.throughput.prompt_tokens_total = int(s(self._get(parsed,

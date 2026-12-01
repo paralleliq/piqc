@@ -68,3 +68,32 @@ def test_convert_gpu_metrics_handles_missing_memory_bandwidth_util() -> None:
     result = orch._convert_gpu_metrics(metrics, pod_name="llama-70b-0")
 
     assert result[0].memory_bandwidth_util_pct is None
+
+
+def test_convert_gpu_metrics_unified_memory_na() -> None:
+    """GB10 unified memory: nvidia-smi memory is [N/A]. GPUInfo must still
+    build, with memory None and the other fields intact."""
+    orch = _make_orchestrator()
+    metrics = [
+        GPUMetrics(
+            gpu_index=0,
+            gpu_model="GB10",
+            memory_total_mb=None,
+            memory_used_mb=None,
+            memory_free_mb=None,
+            utilization_percent=96,
+            memory_utilization_percent=None,
+            temperature_celsius=45,
+            power_draw_watts=12,
+            power_limit_watts=None,
+            collection_timestamp=datetime(2026, 1, 1),
+        )
+    ]
+
+    result = orch._convert_gpu_metrics(metrics, pod_name="spark-0")
+
+    gpu = result[0]
+    assert gpu.type == "GB10"
+    assert gpu.utilization == 96
+    assert gpu.memory_total is None
+    assert gpu.memory_used is None
