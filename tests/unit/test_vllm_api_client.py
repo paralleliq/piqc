@@ -279,6 +279,63 @@ vllm_request_generation_tokens_count 100
         assert metrics.throughput.generation_tokens_p95 is not None
         assert 128 <= metrics.throughput.generation_tokens_p95 <= 256
 
+    def _populate(self, text: str) -> VLLMRuntimeMetrics:
+        client = VLLMAPIClient("http://localhost:8000")
+        metrics = VLLMRuntimeMetrics()
+        client._populate_metrics(metrics, PrometheusMetricsParser().parse(text))
+        return metrics
+
+    def test_kv_cache_usage_new_name(self) -> None:
+        """Newer vLLM exposes kv_cache_usage_perc instead of gpu_cache_usage_perc (#26)."""
+        metrics = self._populate("""
+# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.26
+""")
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.26)
+
+    def test_kv_cache_usage_old_name(self) -> None:
+        metrics = self._populate("""
+# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name="m"} 0.45
+""")
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.45)
+
+    def test_prefix_cache_counters_total_suffix(self) -> None:
+        """Counters are published with a _total suffix; hit rate is derived from them (#27)."""
+        metrics = self._populate("""
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="0",model_name="m"} 29431.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="0",model_name="m"} 26336.0
+""")
+        assert metrics.cache.prefix_cache_queries == 29431
+        assert metrics.cache.prefix_cache_hits == 26336
+        assert metrics.cache.prefix_cache_hit_rate == pytest.approx(26336 / 29431)
+
+    def test_prefix_cache_counters_old_names(self) -> None:
+        metrics = self._populate("""
+vllm:prefix_cache_queries{model_name="m"} 200
+vllm:prefix_cache_hits{model_name="m"} 50
+""")
+        assert metrics.cache.prefix_cache_queries == 200
+        assert metrics.cache.prefix_cache_hits == 50
+        assert metrics.cache.prefix_cache_hit_rate == pytest.approx(0.25)
+
+    def test_prefix_cache_hit_rate_gauge_preferred(self) -> None:
+        metrics = self._populate("""
+vllm:cpu_prefix_cache_hit_rate 0.7
+vllm:prefix_cache_queries_total 100
+vllm:prefix_cache_hits_total 10
+""")
+        assert metrics.cache.prefix_cache_hit_rate == pytest.approx(0.7)
+
+    def test_prefix_cache_no_queries(self) -> None:
+        metrics = self._populate("vllm:prefix_cache_queries_total 0\n")
+        assert metrics.cache.prefix_cache_hit_rate == 0.0
+
     @patch.object(VLLMAPIClient, "get_health")
     def test_get_runtime_metrics_unavailable(self, mock_health: Mock) -> None:
         """Test runtime metrics when API unavailable."""
