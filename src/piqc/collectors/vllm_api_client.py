@@ -524,16 +524,26 @@ class VLLMAPIClient:
             'vllm:request_success_total', 'vllm_request_success_total')))
 
         # Cache metrics
+        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first
         metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
+            'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
             'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc'))
         metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
             'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
         metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
             'vllm:cpu_prefix_cache_hit_rate', 'vllm_cpu_prefix_cache_hit_rate'))
+        # Counters are exposed with a _total suffix; the parser keeps names as-is
         metrics.cache.prefix_cache_queries = int(s(self._get(parsed,
+            'vllm:prefix_cache_queries_total', 'vllm_prefix_cache_queries_total',
             'vllm:prefix_cache_queries', 'vllm_prefix_cache_queries')))
         metrics.cache.prefix_cache_hits = int(s(self._get(parsed,
+            'vllm:prefix_cache_hits_total', 'vllm_prefix_cache_hits_total',
             'vllm:prefix_cache_hits', 'vllm_prefix_cache_hits')))
+        # Newer vLLM has no hit rate gauge, so derive it from the counters
+        if metrics.cache.prefix_cache_hit_rate == 0.0 and metrics.cache.prefix_cache_queries > 0:
+            metrics.cache.prefix_cache_hit_rate = (
+                metrics.cache.prefix_cache_hits / metrics.cache.prefix_cache_queries
+            )
 
         # Throughput metrics
         metrics.throughput.prompt_tokens_total = int(s(self._get(parsed,
