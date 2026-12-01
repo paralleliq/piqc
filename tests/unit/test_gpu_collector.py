@@ -158,6 +158,34 @@ class TestParseNvidiaSmiOutput:
         assert result[0].power_draw_watts == 42
         assert result[0].power_limit_watts == 72
 
+    def test_gb10_unified_memory_na_keeps_row(self) -> None:
+        """GB10 reports memory as [N/A]; the row must survive with memory None."""
+        output = "0, NVIDIA GB10, [N/A], [N/A], [N/A], 96, [N/A], 45, 12.34, [N/A]"
+        result = self._collector()._parse_nvidia_smi_output(output)
+        assert len(result) == 1
+        gpu = result[0]
+        assert gpu.gpu_model == "GB10"
+        assert gpu.utilization_percent == 96
+        assert gpu.temperature_celsius == 45
+        assert gpu.memory_total_mb is None
+        assert gpu.memory_used_mb is None
+        assert gpu.memory_free_mb is None
+        assert gpu.to_memory_str(gpu.memory_total_mb) is None
+
+    def test_not_supported_memory_returns_none(self) -> None:
+        output = "0, NVIDIA GB10, [Not Supported], [Not Supported], N/A, 96, 0, 45, 12, 100"
+        result = self._collector()._parse_nvidia_smi_output(output)
+        assert len(result) == 1
+        assert result[0].memory_total_mb is None
+        assert result[0].memory_used_mb is None
+        assert result[0].memory_free_mb is None
+
+    def test_simple_query_na_memory(self) -> None:
+        result = self._collector()._parse_simple_output("0, NVIDIA GB10, [N/A]")
+        assert len(result) == 1
+        assert result[0].memory_total_mb is None
+        assert result[0].memory_used_mb is None
+
 
 class TestFallbackGPUInfo:
     """Tests for fallback GPU info when nvidia-smi is unavailable."""
