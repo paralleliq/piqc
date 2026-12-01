@@ -579,15 +579,14 @@ class VLLMAPIClient:
     ) -> dict[str, float]:
         """Percentiles over the observations made between two scrapes.
 
-        Diffs each bucket's cumulative count. Returns {} (fields stay None)
-        with a single scrape, when no requests finished in the window (idle),
-        or when counts went down (pod restarted between scrapes).
+        Diffs each bucket's cumulative count. With a single scrape, or when no
+        requests finished in the window (low request rate, idle), falls back to
+        the lifetime percentiles. Returns {} when counts went down (pod
+        restarted between scrapes).
         """
-        if previous is None:
-            return {}
         for name in names:
             curr = parsed.get(f'{name}_buckets')
-            if curr is None:
+            if previous is None or curr is None:
                 continue
             prev = previous.get(f'{name}_buckets', {})
             delta = []
@@ -596,7 +595,15 @@ class VLLMAPIClient:
                 if d < 0:
                     return {}
                 delta.append((le, d))
-            return self._parser._calculate_percentiles(delta)
+            if sum(d for _, d in delta) > 0:
+                return self._parser._calculate_percentiles(delta)
+            break
+        # No observations in the window (low request rate or idle): fall back to
+        # the lifetime percentiles rather than reporting nothing.
+        for name in names:
+            lifetime = parsed.get(f'{name}_percentiles')
+            if lifetime:
+                return lifetime
         return {}
 
     def _populate_metrics(
@@ -659,7 +666,9 @@ class VLLMAPIClient:
         metrics.latency.ttft_p99 = ttft.get('p99')
 
         tpot = self._window_percentiles(parsed, previous,
-            'vllm:time_per_output_token_seconds', 'vllm_time_per_output_token_seconds')
+            'vllm:time_per_output_token_seconds', 'vllm_time_per_output_token_seconds',
+            # renamed in newer vLLM
+            'vllm:inter_token_latency_seconds', 'vllm_inter_token_latency_seconds')
         metrics.latency.tpot_p50 = tpot.get('p50')
         metrics.latency.tpot_p95 = tpot.get('p95')
 

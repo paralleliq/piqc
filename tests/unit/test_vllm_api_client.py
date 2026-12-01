@@ -350,7 +350,7 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
         assert metrics.throughput.generation_tokens_total == 50000
         assert metrics.throughput.generation_tokens_per_second is None
         assert metrics.throughput.prompt_tokens_per_second is None
-        assert metrics.latency.ttft_p95 is None
+        assert metrics.latency.ttft_p95 == 0.095  # no window, lifetime fallback
 
     @patch.object(VLLMAPIClient, "get_health")
     @patch.object(VLLMAPIClient, "get_models")
@@ -374,7 +374,7 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
         metrics = client.get_runtime_metrics()
 
         assert metrics.throughput.generation_tokens_per_second == 0.0
-        assert metrics.latency.ttft_p95 is None
+        assert metrics.latency.ttft_p95 == 0.095  # no window, lifetime fallback
 
     @patch.object(VLLMAPIClient, "get_health")
     def test_get_runtime_metrics_unavailable(self, mock_health: Mock) -> None:
