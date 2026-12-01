@@ -5,6 +5,7 @@ Collects dynamic runtime data from vLLM inference servers via their
 OpenAI-compatible API and Prometheus metrics endpoints.
 """
 
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -16,6 +17,23 @@ from piqc.utils.logger import get_logger
 
 
 logger = get_logger(__name__)
+
+# Optional vLLM API key (vLLM --api-key). Only /v1/* routes need it; /health
+# and /metrics stay open, so the model name can also come from /metrics labels.
+API_KEY_ENV = "PIQC_VLLM_API_KEY"
+
+_MODEL_NAME_LABEL = re.compile(r'^vllm[:_][^{\s]*\{[^}]*\bmodel_name="([^"]+)"', re.MULTILINE)
+
+
+def model_name_from_metrics(metrics_text: str) -> Optional[str]:
+    """Return the first model_name label on a vllm metric, or None."""
+    match = _MODEL_NAME_LABEL.search(metrics_text or "")
+    return match.group(1) if match else None
+
+
+def _redact(text: str, secret: Optional[str]) -> str:
+    """Strip a secret out of text before it is logged."""
+    return text.replace(secret, "***") if secret else text
 
 
 # =============================================================================
@@ -324,8 +342,10 @@ class KubectlExecVLLMClient:
         try:
             data = json.loads(result)
             return data.get('data', [])
-        except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse models JSON: {e}")
+        except json.JSONDecodeError:
+            # Typically a 401 when vLLM runs with --api-key; the model name
+            # then comes from the /metrics labels instead.
+            logger.debug("/v1/models did not return JSON, will use /metrics labels")
             return []
     
     def get_metrics_raw(self) -> str:
@@ -355,6 +375,8 @@ class KubectlExecVLLMClient:
         # Parse Prometheus metrics
         try:
             raw_metrics = self.get_metrics_raw()
+            if not metrics.loaded_model:
+                metrics.loaded_model = model_name_from_metrics(raw_metrics)
             parsed = self._parser.parse(raw_metrics)
             self._populate_metrics(metrics, parsed)
         except Exception as e:
@@ -388,16 +410,24 @@ class VLLMAPIClient:
     MODELS_ENDPOINT = "/v1/models"
     HEALTH_ENDPOINT = "/health"
 
-    def __init__(self, base_url: str, timeout: int = DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: int = DEFAULT_TIMEOUT,
+        api_key: Optional[str] = None,
+    ) -> None:
         """
         Initialize the vLLM API client.
 
         Args:
             base_url: Base URL of the vLLM server (e.g., "http://localhost:8000")
             timeout: Request timeout in seconds.
+            api_key: vLLM API key for /v1/* routes. Defaults to the
+                PIQC_VLLM_API_KEY env var. Never logged.
         """
         self.base_url = base_url.rstrip('/')
         self.timeout = timeout
+        self._api_key = api_key or os.environ.get(API_KEY_ENV) or None
         self._parser = PrometheusMetricsParser()
 
     def get_health(self) -> bool:
@@ -423,16 +453,23 @@ class VLLMAPIClient:
         Returns:
             List of model objects from /v1/models endpoint.
         """
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
         try:
             response = requests.get(
                 f"{self.base_url}{self.MODELS_ENDPOINT}",
                 timeout=self.timeout,
+                headers=headers,
             )
+            if response.status_code == 401:
+                logger.debug(
+                    "/v1/models returned 401 (vLLM --api-key); using /metrics labels for the model name"
+                )
+                return []
             response.raise_for_status()
             data = response.json()
             return data.get('data', [])
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Failed to get models: {e}")
+        except (requests.exceptions.RequestException, ValueError) as e:
+            logger.warning(f"Failed to get models: {_redact(str(e), self._api_key)}")
             return []
 
     def get_metrics_raw(self) -> str:
@@ -477,10 +514,12 @@ class VLLMAPIClient:
         # Parse Prometheus metrics
         try:
             raw_metrics = self.get_metrics_raw()
+            if not metrics.loaded_model:
+                metrics.loaded_model = model_name_from_metrics(raw_metrics)
             parsed = self._parser.parse(raw_metrics)
             self._populate_metrics(metrics, parsed)
         except Exception as e:
-            logger.warning(f"Failed to get Prometheus metrics via kubectl exec: {e}")
+            logger.warning(f"Failed to get Prometheus metrics: {_redact(str(e), self._api_key)}")
 
         return metrics
 
