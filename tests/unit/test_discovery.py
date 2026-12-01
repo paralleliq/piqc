@@ -15,6 +15,7 @@ from kubernetes.client import (
     V1EnvVar,
     V1Toleration,
     V1Volume,
+    V1OwnerReference,
 )
 
 from piqc.core.discovery import (
@@ -343,3 +344,75 @@ class TestDeploymentDiscovery:
         
         assert len(filtered) == 1
         assert filtered[0].metadata.name == "running"
+
+
+class TestOwnerResolution:
+    """Owner kind/name for pods owned by Jobs, CronJobs, DaemonSets, or nothing."""
+
+    @staticmethod
+    def _owned_pod(name: str, kind: str, owner_name: str) -> V1Pod:
+        pod = create_mock_pod(name=name, image="vllm/vllm-openai:v0.2.0")
+        pod.metadata.owner_references = [
+            V1OwnerReference(
+                api_version="batch/v1" if kind == "Job" else "apps/v1",
+                kind=kind,
+                name=owner_name,
+                uid="uid-1",
+            )
+        ]
+        return pod
+
+    def test_job_owned_pod(self) -> None:
+        pod = self._owned_pod("nightly-eval-7xk2p", "Job", "nightly-eval")
+        deployment = DeploymentDiscovery().analyze_pod(pod)
+
+        assert deployment is not None
+        assert deployment.deployment_type == "Job"
+        assert deployment.name == "nightly-eval"
+
+    def test_cronjob_child_job_pod(self) -> None:
+        pod = self._owned_pod("batch-infer-29420160-abcde", "Job", "batch-infer-29420160")
+        deployment = DeploymentDiscovery().analyze_pod(pod)
+
+        assert deployment is not None
+        assert deployment.deployment_type == "CronJob"
+        assert deployment.name == "batch-infer"
+
+    def test_job_name_with_short_numeric_suffix_stays_job(self) -> None:
+        pod = self._owned_pod("run-42-abcde", "Job", "run-42")
+        deployment = DeploymentDiscovery().analyze_pod(pod)
+
+        assert deployment is not None
+        assert deployment.deployment_type == "Job"
+        assert deployment.name == "run-42"
+
+    def test_cronjob_runs_group_into_one_workload(self) -> None:
+        discovery = DeploymentDiscovery()
+        pods = [
+            self._owned_pod("batch-infer-29420160-abcde", "Job", "batch-infer-29420160"),
+            self._owned_pod("batch-infer-29420220-fghij", "Job", "batch-infer-29420220"),
+        ]
+        grouped = discovery.group_deployments(
+            [d for d in (discovery.analyze_pod(p) for p in pods) if d]
+        )
+
+        assert len(grouped) == 1
+        assert grouped[0].deployment_type == "CronJob"
+        assert grouped[0].name == "batch-infer"
+        assert grouped[0].replicas == 2
+
+    def test_daemonset_owned_pod(self) -> None:
+        pod = self._owned_pod("gpu-infer-x7k2p", "DaemonSet", "gpu-infer")
+        deployment = DeploymentDiscovery().analyze_pod(pod)
+
+        assert deployment is not None
+        assert deployment.deployment_type == "DaemonSet"
+        assert deployment.name == "gpu-infer"
+
+    def test_bare_pod_without_owner(self) -> None:
+        pod = create_mock_pod(name="standalone-vllm", image="vllm/vllm-openai:v0.2.0")
+        deployment = DeploymentDiscovery().analyze_pod(pod)
+
+        assert deployment is not None
+        assert deployment.deployment_type == "Pod"
+        assert deployment.name == "standalone-vllm"

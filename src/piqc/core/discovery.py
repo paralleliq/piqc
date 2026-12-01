@@ -380,6 +380,11 @@ class FrameworkDetector:
         return False
 
 
+# A Job created by a CronJob is named <cronjob>-<scheduled time>, the suffix
+# being the schedule time in minutes since the epoch (8 digits today).
+CRONJOB_CHILD_JOB_NAME = re.compile(r"^(.+)-(\d{8,})$")
+
+
 class DeploymentDiscovery:
     """
     Discovers AI/ML inference deployments in Kubernetes.
@@ -516,36 +521,45 @@ class DeploymentDiscovery:
             if pod.status and pod.status.phase == "Running"
         ]
     
-    def _get_owner_name(self, pod: V1Pod) -> Optional[str]:
-        """Get the name of the pod's owner deployment/statefulset."""
+    def _resolve_owner(self, pod: V1Pod) -> Optional[tuple[str, str]]:
+        """Resolve the pod's owning workload as (kind, name).
+
+        ReplicaSet maps to its Deployment. A Job created by a CronJob maps to
+        the CronJob, so successive runs group as one workload. The CronJob is
+        inferred from the Job's name (``<cronjob>-<scheduled time>``, where the
+        suffix is the schedule time in minutes since the epoch), which avoids
+        an extra API call and the ``get`` on ``batch/jobs`` it would need.
+        """
         if not pod.metadata or not pod.metadata.owner_references:
             return None
-        
+
         for owner in pod.metadata.owner_references:
-            if owner.kind in ("ReplicaSet", "StatefulSet"):
-                # For ReplicaSet, try to get the Deployment name
-                if owner.kind == "ReplicaSet" and owner.name:
-                    # ReplicaSet names are usually deployment-name-hash
-                    parts = owner.name.rsplit("-", 1)
-                    if len(parts) == 2:
-                        return parts[0]
-                return owner.name
-        
-        return None
-    
-    def _get_owner_kind(self, pod: V1Pod) -> Optional[str]:
-        """Get the kind of the pod's owner."""
-        if not pod.metadata or not pod.metadata.owner_references:
-            return None
-        
-        for owner in pod.metadata.owner_references:
+            if not owner.name:
+                continue
             if owner.kind == "ReplicaSet":
-                return "Deployment"
-            elif owner.kind in ("StatefulSet", "DaemonSet"):
-                return owner.kind
-        
+                # ReplicaSet names are usually deployment-name-hash
+                parts = owner.name.rsplit("-", 1)
+                return "Deployment", parts[0] if len(parts) == 2 else owner.name
+            if owner.kind in ("StatefulSet", "DaemonSet"):
+                return owner.kind, owner.name
+            if owner.kind == "Job":
+                match = CRONJOB_CHILD_JOB_NAME.match(owner.name)
+                if match:
+                    return "CronJob", match.group(1)
+                return "Job", owner.name
+
         return None
-    
+
+    def _get_owner_name(self, pod: V1Pod) -> Optional[str]:
+        """Get the name of the pod's owning workload."""
+        owner = self._resolve_owner(pod)
+        return owner[1] if owner else None
+
+    def _get_owner_kind(self, pod: V1Pod) -> Optional[str]:
+        """Get the kind of the pod's owning workload."""
+        owner = self._resolve_owner(pod)
+        return owner[0] if owner else None
+
     def _get_main_container(self, pod: V1Pod) -> Optional[V1Container]:
         """Get the main container from a pod."""
         if not pod.spec or not pod.spec.containers:
