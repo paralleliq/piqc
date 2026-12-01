@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 from kubernetes.client import V1Container, V1ObjectMeta, V1Pod, V1PodSpec, V1Service, V1ServicePort, V1ServiceSpec
 
-from piqc.core.coverage import CoverageAnalyzer
+from piqc.core.coverage import CoverageAnalyzer, _selector_matches
 from piqc.core.discovery import classify_infra_pod
 from piqc.core.k8s_client import K8sClient
 from piqc.models.coverage import CoverageReport
@@ -188,6 +188,29 @@ class TestObservabilityLayer:
         scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
         assert scrape_check.status == "partial"
 
+    def test_servicemonitor_match_expressions_exists_matches(self) -> None:
+        service_monitors = [
+            {"spec": {"selector": {"matchExpressions": [{"key": "app", "operator": "Exists"}]}}}
+        ]
+        client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=service_monitors)
+        analyzer = CoverageAnalyzer(client)
+        specs = [create_test_modelspec(name="a", framework="vllm")]
+        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+
+        scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
+        assert scrape_check.status == "detected"
+        assert "1/1" in scrape_check.detail
+
+    def test_servicemonitor_empty_selector_is_skipped(self) -> None:
+        service_monitors = [{"spec": {"selector": {}}}]
+        client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=service_monitors)
+        analyzer = CoverageAnalyzer(client)
+        specs = [create_test_modelspec(name="a", framework="vllm")]
+        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+
+        scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
+        assert scrape_check.status == "partial"
+
     def test_no_vllm_specs_skips_scrape_check(self) -> None:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=[])
         analyzer = CoverageAnalyzer(client)
@@ -231,3 +254,47 @@ class TestCoverageReportHelpers:
         assert len(report.all_checks) == (
             len(report.gpu_hardware) + len(report.serving_framework) + len(report.observability)
         )
+
+
+def _expr_matches(key: str, operator: str, values: list[str] | None = None) -> bool:
+    expr: dict = {"key": key, "operator": operator}
+    if values is not None:
+        expr["values"] = values
+    return _selector_matches({"matchExpressions": [expr]}, {"app": "vllm", "tier": "serving"})
+
+
+class TestSelectorMatches:
+    def test_in(self) -> None:
+        assert _expr_matches("app", "In", ["vllm", "x"])
+        assert not _expr_matches("app", "In", ["x"])
+        assert not _expr_matches("missing", "In", ["x"])
+
+    def test_not_in(self) -> None:
+        assert _expr_matches("app", "NotIn", ["x"])
+        assert _expr_matches("missing", "NotIn", ["x"])
+        assert not _expr_matches("app", "NotIn", ["vllm"])
+
+    def test_exists(self) -> None:
+        assert _expr_matches("app", "Exists")
+        assert not _expr_matches("missing", "Exists")
+
+    def test_does_not_exist(self) -> None:
+        assert _expr_matches("missing", "DoesNotExist")
+        assert not _expr_matches("app", "DoesNotExist")
+
+    def test_unknown_operator_does_not_match(self) -> None:
+        assert not _expr_matches("app", "Gt", ["1"])
+
+    def test_match_labels_and_expressions_must_all_hold(self) -> None:
+        selector = {
+            "matchLabels": {"app": "vllm"},
+            "matchExpressions": [
+                {"key": "tier", "operator": "In", "values": ["serving"]},
+                {"key": "canary", "operator": "DoesNotExist"},
+            ],
+        }
+        labels = {"app": "vllm", "tier": "serving"}
+        assert _selector_matches(selector, labels)
+        assert not _selector_matches(selector, {**labels, "canary": "true"})
+        assert not _selector_matches(selector, {**labels, "app": "other"})
+        assert not _selector_matches(selector, {"app": "vllm"})
