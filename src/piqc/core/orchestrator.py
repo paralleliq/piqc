@@ -113,6 +113,24 @@ class WorkloadPlacement:
     node_gpu_count: Optional[int]  # None if no pod's node could be resolved
 
 
+def _uses_gpu_without_request(pod) -> bool:
+    """True if a pod uses the GPU through the NVIDIA runtime without an
+    nvidia.com/gpu request: runtimeClassName nvidia, or NVIDIA_VISIBLE_DEVICES
+    set in the pod spec. GPU infrastructure daemons (device plugin,
+    dcgm-exporter, ...) are not counted.
+    """
+    spec = pod.spec
+    if not spec or classify_infra_pod(pod):
+        return False
+    if "nvidia" in (spec.runtime_class_name or "").lower():
+        return True
+    for container in spec.containers or []:
+        for env in container.env or []:
+            if env.name == "NVIDIA_VISIBLE_DEVICES" and (env.value or "").lower() not in ("", "void", "none"):
+                return True
+    return False
+
+
 class ScanResult:
     """Results from a scan operation."""
 
@@ -863,10 +881,18 @@ class ScanOrchestrator:
         except Exception:
             all_pods = []
 
+        # Nodes running a pod that reaches the GPU through the NVIDIA runtime
+        # without requesting nvidia.com/gpu (e.g. vLLM pods sharing one GPU
+        # via --gpu-memory-utilization). The GPU is in use, so never report
+        # these nodes as unallocated.
+        shared_gpu_nodes: set[str] = set()
+
         for pod in all_pods:
             node_name = pod.spec.node_name if pod.spec else None
             if not node_name:
                 continue
+            if _uses_gpu_without_request(pod):
+                shared_gpu_nodes.add(node_name)
             for container in (pod.spec.containers or []):
                 if not container.resources or not container.resources.requests:
                     continue
@@ -889,6 +915,8 @@ class ScanOrchestrator:
                 continue
 
             node_name = node.metadata.name
+            if node_name in shared_gpu_nodes:
+                continue
             allocated = allocated_per_node.get(node_name, 0)
             free = total_gpus - allocated
 
