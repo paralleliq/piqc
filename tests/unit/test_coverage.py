@@ -195,7 +195,7 @@ class TestObservabilityLayer:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=service_monitors)
         analyzer = CoverageAnalyzer(client)
         specs = [create_test_modelspec(name="a", framework="vllm")]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze({}, modelspecs=specs, total_nodes=0)
 
         scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
         assert scrape_check.status == "detected"
@@ -206,7 +206,7 @@ class TestObservabilityLayer:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=service_monitors)
         analyzer = CoverageAnalyzer(client)
         specs = [create_test_modelspec(name="a", framework="vllm")]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze({}, modelspecs=specs, total_nodes=0)
 
         scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
         assert scrape_check.status == "partial"
