@@ -6,6 +6,7 @@ OpenAI-compatible API and Prometheus metrics endpoints.
 """
 
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
@@ -53,8 +54,9 @@ class VLLMThroughputMetrics:
 
     prompt_tokens_total: int = 0
     generation_tokens_total: int = 0
-    prompt_tokens_per_second: float = 0.0
-    generation_tokens_per_second: float = 0.0
+    # None when it can't be measured (only one /metrics scrape succeeded)
+    prompt_tokens_per_second: Optional[float] = None
+    generation_tokens_per_second: Optional[float] = None
     prompt_tokens_p95: Optional[float] = None
     prompt_tokens_p50: Optional[float] = None
     generation_tokens_p50: Optional[float] = None
@@ -183,6 +185,12 @@ class PrometheusMetricsParser:
             if buckets:
                 percentiles = self._calculate_percentiles(buckets)
                 metrics[f'{hist_name}_percentiles'] = percentiles
+                # Raw cumulative counts per bucket edge (summed across label
+                # sets), so two scrapes can be diffed into a recent window.
+                summed: dict[float, float] = {}
+                for le, count in buckets:
+                    summed[le] = summed.get(le, 0.0) + count
+                metrics[f'{hist_name}_buckets'] = summed
 
         return metrics
 
@@ -229,6 +237,33 @@ class PrometheusMetricsParser:
 
 
 
+# Seconds between the two /metrics scrapes. Throughput and latency
+# percentiles are computed from the change between them, so they describe
+# the last few seconds instead of everything since the pod started.
+SCRAPE_INTERVAL_SECONDS = 5.0
+
+
+def _scrape_twice(
+    client: Any,
+    interval: float,
+) -> tuple[Optional[dict[str, Any]], dict[str, Any], Optional[float]]:
+    """Scrape /metrics, wait `interval` seconds, scrape again.
+
+    Returns (previous, current, elapsed_seconds). If the second scrape
+    fails, returns (None, first, None) so callers still get the gauges
+    but leave rates and windowed percentiles unset.
+    """
+    first = client._parser.parse(client.get_metrics_raw())
+    t0 = time.monotonic()
+    time.sleep(interval)
+    try:
+        second = client._parser.parse(client.get_metrics_raw())
+    except Exception as e:
+        logger.warning(f"Second /metrics scrape failed, rates left unset: {e}")
+        return None, first, None
+    return first, second, time.monotonic() - t0
+
+
 class KubectlExecVLLMClient:
     """
     vLLM API client that uses kubectl exec for remote access.
@@ -246,6 +281,7 @@ class KubectlExecVLLMClient:
         pod_name: str,
         port: int = 8000,
         timeout: int = DEFAULT_TIMEOUT,
+        scrape_interval: float = SCRAPE_INTERVAL_SECONDS,
     ) -> None:
         """
         Initialize kubectl exec-based vLLM client.
@@ -262,6 +298,7 @@ class KubectlExecVLLMClient:
         self.pod_name = pod_name
         self.port = port
         self.timeout = timeout
+        self.scrape_interval = scrape_interval
         self._parser = PrometheusMetricsParser()
     
     def _exec_curl(self, endpoint: str) -> Optional[str]:
@@ -354,9 +391,8 @@ class KubectlExecVLLMClient:
         
         # Parse Prometheus metrics
         try:
-            raw_metrics = self.get_metrics_raw()
-            parsed = self._parser.parse(raw_metrics)
-            self._populate_metrics(metrics, parsed)
+            previous, parsed, elapsed = _scrape_twice(self, self.scrape_interval)
+            self._populate_metrics(metrics, parsed, previous, elapsed)
         except Exception as e:
             logger.warning(f"Failed to get Prometheus metrics via kubectl exec: {e}")
         
@@ -366,11 +402,13 @@ class KubectlExecVLLMClient:
         self,
         metrics: VLLMRuntimeMetrics,
         parsed: dict[str, Any],
+        previous: Optional[dict[str, Any]] = None,
+        elapsed: Optional[float] = None,
     ) -> None:
         """Populate VLLMRuntimeMetrics from parsed Prometheus data."""
         # Use same logic as VLLMAPIClient
         client = VLLMAPIClient("http://dummy", timeout=self.timeout)
-        client._populate_metrics(metrics, parsed)
+        client._populate_metrics(metrics, parsed, previous, elapsed)
 
 
 class VLLMAPIClient:
@@ -388,16 +426,23 @@ class VLLMAPIClient:
     MODELS_ENDPOINT = "/v1/models"
     HEALTH_ENDPOINT = "/health"
 
-    def __init__(self, base_url: str, timeout: int = DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: int = DEFAULT_TIMEOUT,
+        scrape_interval: float = SCRAPE_INTERVAL_SECONDS,
+    ) -> None:
         """
         Initialize the vLLM API client.
 
         Args:
             base_url: Base URL of the vLLM server (e.g., "http://localhost:8000")
             timeout: Request timeout in seconds.
+            scrape_interval: Seconds between the two /metrics scrapes.
         """
         self.base_url = base_url.rstrip('/')
         self.timeout = timeout
+        self.scrape_interval = scrape_interval
         self._parser = PrometheusMetricsParser()
 
     def get_health(self) -> bool:
@@ -476,11 +521,10 @@ class VLLMAPIClient:
 
         # Parse Prometheus metrics
         try:
-            raw_metrics = self.get_metrics_raw()
-            parsed = self._parser.parse(raw_metrics)
-            self._populate_metrics(metrics, parsed)
+            previous, parsed, elapsed = _scrape_twice(self, self.scrape_interval)
+            self._populate_metrics(metrics, parsed, previous, elapsed)
         except Exception as e:
-            logger.warning(f"Failed to get Prometheus metrics via kubectl exec: {e}")
+            logger.warning(f"Failed to get Prometheus metrics: {e}")
 
         return metrics
 
@@ -504,12 +548,70 @@ class VLLMAPIClient:
                 return v
         return None
 
+    def _rate(
+        self,
+        parsed: dict[str, Any],
+        previous: Optional[dict[str, Any]],
+        elapsed: Optional[float],
+        *keys: str,
+    ) -> Optional[float]:
+        """Per-second rate of a counter between two scrapes.
+
+        None with a single scrape, a zero/negative interval, or a counter
+        that went down (pod restarted between scrapes).
+        """
+        if previous is None or not elapsed or elapsed <= 0:
+            return None
+        curr = self._get(parsed, *keys)
+        prev = self._get(previous, *keys)
+        if curr is None or prev is None:
+            return None
+        delta = self._scalar(curr) - self._scalar(prev)
+        if delta < 0:
+            return None
+        return delta / elapsed
+
+    def _window_percentiles(
+        self,
+        parsed: dict[str, Any],
+        previous: Optional[dict[str, Any]],
+        *names: str,
+    ) -> dict[str, float]:
+        """Percentiles over the observations made between two scrapes.
+
+        Diffs each bucket's cumulative count. Returns {} (fields stay None)
+        with a single scrape, when no requests finished in the window (idle),
+        or when counts went down (pod restarted between scrapes).
+        """
+        if previous is None:
+            return {}
+        for name in names:
+            curr = parsed.get(f'{name}_buckets')
+            if curr is None:
+                continue
+            prev = previous.get(f'{name}_buckets', {})
+            delta = []
+            for le in sorted(curr):
+                d = curr[le] - prev.get(le, 0.0)
+                if d < 0:
+                    return {}
+                delta.append((le, d))
+            return self._parser._calculate_percentiles(delta)
+        return {}
+
     def _populate_metrics(
         self,
         metrics: VLLMRuntimeMetrics,
         parsed: dict[str, Any],
+        previous: Optional[dict[str, Any]] = None,
+        elapsed: Optional[float] = None,
     ) -> None:
-        """Populate VLLMRuntimeMetrics from parsed Prometheus data."""
+        """Populate VLLMRuntimeMetrics from parsed Prometheus data.
+
+        `parsed` is the latest scrape. With `previous` (an earlier scrape) and
+        `elapsed` (seconds between them), token rates and latency percentiles
+        cover just that window. Without them those fields stay None.
+        """
 
         s = self._scalar
 
@@ -540,47 +642,32 @@ class VLLMAPIClient:
             'vllm:prompt_tokens_total', 'vllm_prompt_tokens_total')))
         metrics.throughput.generation_tokens_total = int(s(self._get(parsed,
             'vllm:generation_tokens_total', 'vllm_generation_tokens_total')))
-        metrics.throughput.prompt_tokens_per_second = s(self._get(parsed,
-            'vllm:avg_prompt_throughput_toks_per_s', 'vllm_avg_prompt_throughput_toks_per_s'))
-        metrics.throughput.generation_tokens_per_second = s(self._get(parsed,
-            'vllm:avg_generation_throughput_toks_per_s', 'vllm_avg_generation_throughput_toks_per_s'))
+        # Token throughput: change in the token counters between the two
+        # scrapes divided by the time between them. Older vLLM versions also
+        # export an averaged gauge; it's not used, the counters work on all
+        # versions and give one consistent definition.
+        metrics.throughput.prompt_tokens_per_second = self._rate(parsed, previous, elapsed,
+            'vllm:prompt_tokens_total', 'vllm_prompt_tokens_total')
+        metrics.throughput.generation_tokens_per_second = self._rate(parsed, previous, elapsed,
+            'vllm:generation_tokens_total', 'vllm_generation_tokens_total')
 
-        # Fallback: derive generation throughput from inter-token latency histogram
-        # (vLLM 0.14+ removed avg_generation_throughput gauge, use 1/mean_ITL instead)
-        if metrics.throughput.generation_tokens_per_second == 0.0:
-            itl_sum = s(self._get(parsed,
-                'vllm:inter_token_latency_seconds_sum', 'vllm_inter_token_latency_seconds_sum'))
-            itl_count = s(self._get(parsed,
-                'vllm:inter_token_latency_seconds_count', 'vllm_inter_token_latency_seconds_count'))
-            logger.debug(f"ITL fallback: sum={itl_sum} count={itl_count}")
-            if itl_sum > 0 and itl_count > 0:
-                mean_itl = itl_sum / itl_count
-                metrics.throughput.generation_tokens_per_second = 1.0 / mean_itl
-                logger.debug(f"Derived throughput from ITL: {metrics.throughput.generation_tokens_per_second:.1f} tok/s")
+        # Latency percentiles over the scrape window, not since pod start
+        ttft = self._window_percentiles(parsed, previous,
+            'vllm:time_to_first_token_seconds', 'vllm_time_to_first_token_seconds')
+        metrics.latency.ttft_p50 = ttft.get('p50')
+        metrics.latency.ttft_p95 = ttft.get('p95')
+        metrics.latency.ttft_p99 = ttft.get('p99')
 
-        # Latency metrics (from histogram percentiles)
-        ttft_percentiles = parsed.get('vllm:time_to_first_token_seconds_percentiles', {})
-        if not ttft_percentiles:
-            ttft_percentiles = parsed.get('vllm_time_to_first_token_seconds_percentiles', {})
+        tpot = self._window_percentiles(parsed, previous,
+            'vllm:time_per_output_token_seconds', 'vllm_time_per_output_token_seconds')
+        metrics.latency.tpot_p50 = tpot.get('p50')
+        metrics.latency.tpot_p95 = tpot.get('p95')
 
-        metrics.latency.ttft_p50 = ttft_percentiles.get('p50')
-        metrics.latency.ttft_p95 = ttft_percentiles.get('p95')
-        metrics.latency.ttft_p99 = ttft_percentiles.get('p99')
-
-        tpot_percentiles = parsed.get('vllm:time_per_output_token_seconds_percentiles', {})
-        if not tpot_percentiles:
-            tpot_percentiles = parsed.get('vllm_time_per_output_token_seconds_percentiles', {})
-
-        metrics.latency.tpot_p50 = tpot_percentiles.get('p50')
-        metrics.latency.tpot_p95 = tpot_percentiles.get('p95')
-
-        e2e_percentiles = parsed.get('vllm:e2e_request_latency_seconds_percentiles', {})
-        if not e2e_percentiles:
-            e2e_percentiles = parsed.get('vllm_e2e_request_latency_seconds_percentiles', {})
-
-        metrics.latency.e2e_p50 = e2e_percentiles.get('p50')
-        metrics.latency.e2e_p95 = e2e_percentiles.get('p95')
-        metrics.latency.e2e_p99 = e2e_percentiles.get('p99')
+        e2e = self._window_percentiles(parsed, previous,
+            'vllm:e2e_request_latency_seconds', 'vllm_e2e_request_latency_seconds')
+        metrics.latency.e2e_p50 = e2e.get('p50')
+        metrics.latency.e2e_p95 = e2e.get('p95')
+        metrics.latency.e2e_p99 = e2e.get('p99')
 
         # Prompt LENGTH distribution (tokens per request), not a throughput
         # rate like prompt_tokens_per_second above -- same histogram-bucket

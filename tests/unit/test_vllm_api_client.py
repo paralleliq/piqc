@@ -202,7 +202,7 @@ vllm_num_requests_running 5
 vllm_num_requests_waiting 2
 vllm_gpu_cache_usage_perc 0.45
 """
-        client = VLLMAPIClient("http://localhost:8000")
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
         metrics = client.get_runtime_metrics()
 
         assert metrics.api_available is True
@@ -234,7 +234,7 @@ vllm_request_prompt_tokens_bucket{le="1024"} 100
 vllm_request_prompt_tokens_bucket{le="+Inf"} 100
 vllm_request_prompt_tokens_count 100
 """
-        client = VLLMAPIClient("http://localhost:8000")
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
         metrics = client.get_runtime_metrics()
 
         assert metrics.throughput.prompt_tokens_p95 is not None
@@ -271,13 +271,110 @@ vllm_request_generation_tokens_bucket{le="512"} 100
 vllm_request_generation_tokens_bucket{le="+Inf"} 100
 vllm_request_generation_tokens_count 100
 """
-        client = VLLMAPIClient("http://localhost:8000")
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
         metrics = client.get_runtime_metrics()
 
         assert metrics.throughput.generation_tokens_p50 is not None
         assert 64 <= metrics.throughput.generation_tokens_p50 <= 128
         assert metrics.throughput.generation_tokens_p95 is not None
         assert 128 <= metrics.throughput.generation_tokens_p95 <= 256
+
+    @patch("piqc.collectors.vllm_api_client.time.monotonic")
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_get_runtime_metrics_rates_from_two_scrapes(
+        self,
+        mock_metrics: Mock,
+        mock_models: Mock,
+        mock_health: Mock,
+        mock_monotonic: Mock,
+    ) -> None:
+        """Token rates and latency percentiles come from the change between
+        two scrapes, not from totals since the pod started."""
+        mock_health.return_value = True
+        mock_models.return_value = [{"id": "llama-7b"}]
+        mock_monotonic.side_effect = [100.0, 105.0]
+        # Since pod start: 1000 requests, all fast (<= 0.1s)
+        first = """
+vllm:prompt_tokens_total 10000
+vllm:generation_tokens_total 50000
+vllm:time_to_first_token_seconds_bucket{le="0.1"} 1000
+vllm:time_to_first_token_seconds_bucket{le="1.0"} 1000
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
+"""
+        # In the window: 100 new requests, all between 0.1s and 1.0s
+        second = """
+vllm:prompt_tokens_total 12500
+vllm:generation_tokens_total 51000
+vllm:time_to_first_token_seconds_bucket{le="0.1"} 1000
+vllm:time_to_first_token_seconds_bucket{le="1.0"} 1100
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1100
+"""
+        mock_metrics.side_effect = [first, second]
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
+        metrics = client.get_runtime_metrics()
+
+        assert metrics.throughput.prompt_tokens_per_second == pytest.approx(500.0)
+        assert metrics.throughput.generation_tokens_per_second == pytest.approx(200.0)
+        # Lifetime p95 would be <= 0.1s; the window only has slow requests
+        assert metrics.latency.ttft_p95 is not None
+        assert 0.1 < metrics.latency.ttft_p95 <= 1.0
+
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_get_runtime_metrics_single_scrape_leaves_rates_unset(
+        self,
+        mock_metrics: Mock,
+        mock_models: Mock,
+        mock_health: Mock,
+    ) -> None:
+        """If the second scrape fails, rates and latency percentiles stay
+        None instead of a lifetime average; gauges are still filled."""
+        mock_health.return_value = True
+        mock_models.return_value = [{"id": "llama-7b"}]
+        mock_metrics.side_effect = [
+            """
+vllm_num_requests_running 3
+vllm:generation_tokens_total 50000
+vllm:time_to_first_token_seconds_bucket{le="0.1"} 1000
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
+""",
+            Exception("connection reset"),
+        ]
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
+        metrics = client.get_runtime_metrics()
+
+        assert metrics.requests.running == 3
+        assert metrics.throughput.generation_tokens_total == 50000
+        assert metrics.throughput.generation_tokens_per_second is None
+        assert metrics.throughput.prompt_tokens_per_second is None
+        assert metrics.latency.ttft_p95 is None
+
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_get_runtime_metrics_idle_window(
+        self,
+        mock_metrics: Mock,
+        mock_models: Mock,
+        mock_health: Mock,
+    ) -> None:
+        """No traffic between scrapes: rate is 0.0, latency stays None."""
+        mock_health.return_value = True
+        mock_models.return_value = [{"id": "llama-7b"}]
+        same = """
+vllm:generation_tokens_total 50000
+vllm:time_to_first_token_seconds_bucket{le="0.1"} 1000
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
+"""
+        mock_metrics.side_effect = [same, same]
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0.01)
+        metrics = client.get_runtime_metrics()
+
+        assert metrics.throughput.generation_tokens_per_second == 0.0
+        assert metrics.latency.ttft_p95 is None
 
     @patch.object(VLLMAPIClient, "get_health")
     def test_get_runtime_metrics_unavailable(self, mock_health: Mock) -> None:
