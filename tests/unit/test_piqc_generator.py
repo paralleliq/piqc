@@ -313,6 +313,27 @@ class TestFactExtraction:
             facts = data["objects"][0]["facts"]
             assert "vllm.dtype" in facts
             assert facts["vllm.dtype"]["value"] == "bfloat16"
+            assert facts["vllm.dtype"]["dataConfidence"] == "high"
+            assert facts["runtime.dtypeSource"]["value"] == "explicit"
+
+    def test_extract_vllm_dtype_defaults_to_auto(self) -> None:
+        """Unset --dtype reports vLLM's own default "auto", marked as defaulted."""
+        generator = PIQCGenerator()
+        modelspec = create_test_modelspec(precision=None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = generator.generate([modelspec], tmpdir)
+
+            with open(output_file) as f:
+                data = json.load(f)
+
+            facts = data["objects"][0]["facts"]
+            assert facts["vllm.dtype"]["value"] == "auto"
+            assert facts["vllm.dtype"]["source"]["method"] == "vllm_default"
+            assert facts["vllm.dtype"]["dataConfidence"] == "medium"
+            assert facts["runtime.dtypeSource"]["value"] == "default"
+            # runtime.dtype stays engine-agnostic: only set when observed
+            assert "runtime.dtype" not in facts
 
     def test_extract_vllm_enable_chunked_prefill(self) -> None:
         """Test vllm.enableChunkedPrefill fact extraction."""
@@ -746,8 +767,8 @@ class TestRuntimeMetrics:
 class TestFactErrors:
     """Tests for factErrors generation for missing required facts."""
 
-    def test_missing_precision_generates_error(self) -> None:
-        """Test missing dtype generates factError."""
+    def test_missing_precision_no_error(self) -> None:
+        """Unset dtype is vLLM's "auto" default, not a missing fact."""
         generator = PIQCGenerator()
         modelspec = create_test_modelspec(precision=None)
 
@@ -759,8 +780,7 @@ class TestFactErrors:
 
             errors = data.get("factErrors", [])
             dtype_errors = [e for e in errors if e["factKey"] == "vllm.dtype"]
-            assert len(dtype_errors) == 1
-            assert dtype_errors[0]["severity"] == "warning"
+            assert dtype_errors == []
 
     def test_missing_gpu_metrics_generates_errors(self) -> None:
         """Test missing GPU generates factErrors."""
