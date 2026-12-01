@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Fixed
+- vLLM servers started with `--api-key` no longer produce a `/v1/models` 401 warning per scan. Set `PIQC_VLLM_API_KEY` to send the key (never logged); without it, the loaded model name is read from the `model_name` label on `/metrics`, which needs no auth. (#32)
+
 ## [1.11.0] — 2026-10-28
 
 ### Changed

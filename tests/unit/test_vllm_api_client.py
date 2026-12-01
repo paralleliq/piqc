@@ -331,3 +331,88 @@ class TestDiscoverVLLMService:
 
         result = discover_vllm_service(mock_client, "default", "vllm-pod")
         assert result[0] == "http://10.0.0.1:8080"
+
+
+class TestVLLMAPIKey:
+    """vLLM servers started with --api-key (issue #32)."""
+
+    METRICS = (
+        '# HELP vllm:num_requests_running Number of running requests\n'
+        'vllm:num_requests_running{engine="0",model_name="Qwen/Qwen3-8B"} 3.0\n'
+    )
+
+    def test_model_name_from_metrics(self) -> None:
+        from piqc.collectors.vllm_api_client import model_name_from_metrics
+
+        assert model_name_from_metrics(self.METRICS) == "Qwen/Qwen3-8B"
+        assert model_name_from_metrics("vllm_num_requests_running 5\n") is None
+        assert model_name_from_metrics("") is None
+
+    @patch("requests.get")
+    def test_api_key_sent_as_bearer(self, mock_get: Mock) -> None:
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {"data": [{"id": "m"}]}
+        client = VLLMAPIClient("http://localhost:8000", api_key="secret-key")
+        assert client.get_models() == [{"id": "m"}]
+        assert mock_get.call_args.kwargs["headers"] == {"Authorization": "Bearer secret-key"}
+
+    @patch("requests.get")
+    def test_api_key_from_env(self, mock_get: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PIQC_VLLM_API_KEY", "env-key")
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {"data": []}
+        VLLMAPIClient("http://localhost:8000").get_models()
+        assert mock_get.call_args.kwargs["headers"] == {"Authorization": "Bearer env-key"}
+
+    @patch("requests.get")
+    def test_no_api_key_no_header(self, mock_get: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("PIQC_VLLM_API_KEY", raising=False)
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {"data": []}
+        VLLMAPIClient("http://localhost:8000").get_models()
+        assert mock_get.call_args.kwargs["headers"] is None
+
+    @patch("requests.get")
+    def test_401_returns_empty_without_warning(self, mock_get: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("PIQC_VLLM_API_KEY", raising=False)
+        mock_get.return_value.status_code = 401
+        with patch("piqc.collectors.vllm_api_client.logger") as mock_logger:
+            assert VLLMAPIClient("http://localhost:8000").get_models() == []
+        mock_logger.warning.assert_not_called()
+        mock_get.return_value.raise_for_status.assert_not_called()
+
+    @patch("requests.get")
+    def test_api_key_never_logged(self, mock_get: Mock) -> None:
+        mock_get.side_effect = requests_exc("boom Bearer secret-key")
+        with patch("piqc.collectors.vllm_api_client.logger") as mock_logger:
+            assert VLLMAPIClient("http://x", api_key="secret-key").get_models() == []
+        logged = " ".join(
+            str(c) for m in (mock_logger.debug, mock_logger.warning) for c in m.call_args_list
+        )
+        assert "secret-key" not in logged
+
+    @patch.object(VLLMAPIClient, "get_health", return_value=True)
+    @patch.object(VLLMAPIClient, "get_models", return_value=[])
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_runtime_metrics_model_from_metrics_labels(
+        self, mock_metrics: Mock, _models: Mock, _health: Mock
+    ) -> None:
+        mock_metrics.return_value = self.METRICS
+        metrics = VLLMAPIClient("http://localhost:8000").get_runtime_metrics()
+        assert metrics.loaded_model == "Qwen/Qwen3-8B"
+
+    @patch.object(VLLMAPIClient, "get_health", return_value=True)
+    @patch.object(VLLMAPIClient, "get_models", return_value=[{"id": "from-api"}])
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_runtime_metrics_prefers_v1_models(
+        self, mock_metrics: Mock, _models: Mock, _health: Mock
+    ) -> None:
+        mock_metrics.return_value = self.METRICS
+        metrics = VLLMAPIClient("http://localhost:8000").get_runtime_metrics()
+        assert metrics.loaded_model == "from-api"
+
+
+def requests_exc(msg: str) -> Exception:
+    import requests
+
+    return requests.exceptions.ConnectionError(msg)
