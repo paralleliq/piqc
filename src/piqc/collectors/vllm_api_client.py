@@ -469,7 +469,7 @@ class VLLMAPIClient:
             data = response.json()
             return data.get('data', [])
         except (requests.exceptions.RequestException, ValueError) as e:
-            logger.debug(f"Failed to get models: {_redact(str(e), self._api_key)}")
+            logger.warning(f"Failed to get models: {_redact(str(e), self._api_key)}")
             return []
 
     def get_metrics_raw(self) -> str:
