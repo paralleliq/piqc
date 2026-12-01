@@ -783,7 +783,7 @@ class ScanOrchestrator:
                 index=m.gpu_index,
                 type=m.gpu_model,
                 memory_total=m.to_memory_str(m.memory_total_mb),
-                memory_used=m.to_memory_str(m.memory_used_mb) if m.memory_used_mb is not None else None,
+                memory_used=m.to_memory_str(m.memory_used_mb),
                 utilization=m.utilization_percent,
                 temperature=m.temperature_celsius,
                 power_draw=m.power_draw_watts,

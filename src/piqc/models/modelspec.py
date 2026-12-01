@@ -166,7 +166,12 @@ class GPUInfo(BaseModel):
     
     index: int = Field(..., description="GPU index")
     type: str = Field(..., description="GPU type (e.g., A100-SXM4-80GB)")
-    memory_total: str = Field(..., alias="memoryTotal", description="Total GPU memory")
+    memory_total: Optional[str] = Field(
+        None,
+        alias="memoryTotal",
+        description="Total GPU memory. None when nvidia-smi reports [N/A] "
+        "(e.g. unified-memory GPUs like GB10)",
+    )
     memory_used: Optional[str] = Field(None, alias="memoryUsed", description="Used GPU memory")
     utilization: Optional[int] = Field(
         None,

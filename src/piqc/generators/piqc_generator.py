@@ -632,9 +632,10 @@ class PIQCGenerator:
                     observed_at=self._timestamp,
                 )
 
-            # hardware.gpuMemoryGB (required)
-            if gpu.memory_total:
-                memory_gb = self._parse_memory_to_gb(gpu.memory_total)
+            # hardware.gpuMemoryGB (required). Skipped when unknown (None or
+            # unparseable like "unknown"), so it is never reported as 0 GB.
+            memory_gb = self._parse_memory_to_gb(gpu.memory_total) if gpu.memory_total else 0.0
+            if memory_gb > 0:
                 facts["hardware.gpuMemoryGB"] = FactValue(
                     value=memory_gb,
                     source=Source(
@@ -1408,7 +1409,7 @@ class PIQCGenerator:
         ada_patterns = ["L40", "L4", "RTX 40"]
         
         # Blackwell GPUs (compute capability 10.x)
-        blackwell_patterns = ["B100", "B200", "GB200"]
+        blackwell_patterns = ["B100", "B200", "GB200", "GB10"]
         
         all_patterns = ampere_patterns + hopper_patterns + ada_patterns + blackwell_patterns
         

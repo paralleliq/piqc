@@ -35,9 +35,10 @@ class GPUMetrics:
 
     gpu_index: int
     gpu_model: str
-    memory_total_mb: int
-    memory_used_mb: int
-    memory_free_mb: int
+    # None when nvidia-smi reports [N/A] (e.g. GB10 unified memory)
+    memory_total_mb: Optional[int]
+    memory_used_mb: Optional[int]
+    memory_free_mb: Optional[int]
     utilization_percent: Optional[int]
     memory_utilization_percent: Optional[int]
     temperature_celsius: Optional[int]
@@ -45,8 +46,10 @@ class GPUMetrics:
     power_limit_watts: Optional[int]
     collection_timestamp: datetime
     
-    def to_memory_str(self, mb_value: int) -> str:
-        """Convert MB to human-readable string."""
+    def to_memory_str(self, mb_value: Optional[int]) -> Optional[str]:
+        """Convert MB to human-readable string. None stays None (unknown)."""
+        if mb_value is None:
+            return None
         if mb_value >= 1024:
             return f"{mb_value // 1024}GB"
         return f"{mb_value}MB"
@@ -220,9 +223,9 @@ class GPUCollector:
                 metrics.append(GPUMetrics(
                     gpu_index=int(parts[0]),
                     gpu_model=self._clean_gpu_name(parts[1]),
-                    memory_total_mb=int(float(parts[2])),
-                    memory_used_mb=int(float(parts[3])),
-                    memory_free_mb=int(float(parts[4])),
+                    memory_total_mb=_parse_int(parts[2]),
+                    memory_used_mb=_parse_int(parts[3]),
+                    memory_free_mb=_parse_int(parts[4]),
                     utilization_percent=_parse_int(parts[5]),
                     memory_utilization_percent=_parse_int(parts[6]),
                     temperature_celsius=_parse_int(parts[7]),
@@ -252,12 +255,12 @@ class GPUCollector:
                 continue
             
             try:
-                memory_total = int(float(parts[2]))
+                memory_total = _parse_int(parts[2])
                 metrics.append(GPUMetrics(
                     gpu_index=int(parts[0]),
                     gpu_model=self._clean_gpu_name(parts[1]),
                     memory_total_mb=memory_total,
-                    memory_used_mb=0,
+                    memory_used_mb=None,
                     memory_free_mb=memory_total,
                     utilization_percent=None,
                     memory_utilization_percent=None,
