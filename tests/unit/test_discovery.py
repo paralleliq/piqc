@@ -13,6 +13,7 @@ from kubernetes.client import (
     V1PodSpec,
     V1Container,
     V1EnvVar,
+    V1ResourceRequirements,
     V1Toleration,
     V1Volume,
 )
@@ -196,6 +197,42 @@ class TestDeploymentDiscovery:
         deployment = discovery.analyze_pod(pod)
 
         assert deployment is None
+
+    def test_gpu_operator_pods_not_inference(self) -> None:
+        """GPU operator pods match the generic nvidia image hint but aren't inference."""
+        discovery = DeploymentDiscovery()
+
+        for name, image in (
+            ("gpu-operator-5d8c9b7f4-abcde", "nvcr.io/nvidia/gpu-operator:v25.3.0"),
+            (
+                "nvidia-operator-validator-xyz",
+                "nvcr.io/nvidia/cloud-native/gpu-operator-validator:v25.3.0",
+            ),
+            ("nvidia-device-plugin-daemonset-abc", "nvcr.io/nvidia/k8s-device-plugin:v0.17.1"),
+            ("nvidia-dcgm-exporter-abc", "nvcr.io/nvidia/k8s/dcgm-exporter:4.1.1"),
+            ("gpu-feature-discovery-abc", "nvcr.io/nvidia/k8s-device-plugin:v0.17.1"),
+            (
+                "nvidia-container-toolkit-daemonset-abc",
+                "nvcr.io/nvidia/k8s/container-toolkit:v1.17.5-ubuntu20.04",
+            ),
+        ):
+            pod = create_mock_pod(name=name, namespace="gpu-operator", image=image)
+            assert discovery.analyze_pod(pod) is None, name
+
+    def test_nvcr_serving_images_still_detected(self) -> None:
+        """Serving images from the same registry (Triton, NIM) are not excluded."""
+        discovery = DeploymentDiscovery()
+
+        for image in (
+            "nvcr.io/nvidia/tritonserver:24.08-py3",
+            "nvcr.io/nim/meta/llama-3.1-8b-instruct:1.3.3",
+        ):
+            pod = create_mock_pod(name="llm-abc", image=image)
+            pod.spec.containers[0].resources = V1ResourceRequirements(
+                limits={"nvidia.com/gpu": "1"}
+            )
+            deployment = discovery.analyze_pod(pod)
+            assert deployment is not None, image
 
     def test_analyze_pod_captures_full_spec_snapshot(self) -> None:
         """pod_spec_snapshot should carry fields the narrow fact set above

@@ -16,11 +16,19 @@ from piqc.models.coverage import CoverageReport
 from tests.unit.test_piqc_generator import create_test_modelspec
 
 
-def _pod(name: str = "pod", image: str = "nginx:latest") -> V1Pod:
+def _pod(
+    name: str = "pod",
+    image: str = "nginx:latest",
+    labels: dict[str, str] | None = None,
+) -> V1Pod:
     return V1Pod(
-        metadata=V1ObjectMeta(name=name, namespace="default"),
+        metadata=V1ObjectMeta(name=name, namespace="default", labels=labels),
         spec=V1PodSpec(containers=[V1Container(name="main", image=image)]),
     )
+
+
+def _nodes(n: int) -> set[str]:
+    return {f"node-{i}" for i in range(n)}
 
 
 class TestClassifyInfraPod:
@@ -50,6 +58,45 @@ class TestClassifyInfraPod:
         pod = _pod(name="vllm-llama-70b-abc", image="vllm/vllm-openai:v0.4.0")
         assert classify_infra_pod(pod) is None
 
+    def test_gpu_operator_pods(self) -> None:
+        pods = [
+            _pod(name="gpu-operator-5d8c9b7f4-abcde", image="nvcr.io/nvidia/gpu-operator:v25.3.0"),
+            _pod(
+                name="nvidia-operator-validator-xyz",
+                image="nvcr.io/nvidia/cloud-native/gpu-operator-validator:v25.3.0",
+            ),
+            _pod(
+                name="nvidia-container-toolkit-daemonset-abc",
+                image="nvcr.io/nvidia/k8s/container-toolkit:v1.17.5-ubuntu20.04",
+            ),
+            _pod(name="nvidia-mig-manager-abc", image="nvcr.io/nvidia/cloud-native/k8s-mig-manager:v0.12.1"),
+            _pod(name="some-pod", labels={"app.kubernetes.io/managed-by": "gpu-operator"}),
+        ]
+        assert [classify_infra_pod(p) for p in pods] == ["gpu_operator"] * len(pods)
+
+    def test_gpu_operator_device_plugin_and_dcgm_names(self) -> None:
+        assert classify_infra_pod(_pod(name="nvidia-device-plugin-daemonset-abc")) == (
+            "nvidia_device_plugin"
+        )
+        assert classify_infra_pod(_pod(name="nvidia-dcgm-exporter-abc")) == "dcgm_exporter"
+
+    def test_gpu_feature_discovery_in_device_plugin_image(self) -> None:
+        # GFD ships in the k8s-device-plugin image; it must not be counted
+        # as a second device plugin pod.
+        pod = _pod(
+            name="gpu-feature-discovery-abc",
+            image="nvcr.io/nvidia/k8s-device-plugin:v0.17.1",
+        )
+        assert classify_infra_pod(pod) == "gpu_feature_discovery"
+
+    def test_nvcr_serving_images_are_not_infra(self) -> None:
+        for image in (
+            "nvcr.io/nvidia/tritonserver:24.08-py3",
+            "nvcr.io/nim/meta/llama-3.1-8b-instruct:1.3.3",
+            "nvcr.io/nvidia/vllm:25.09-py3",
+        ):
+            assert classify_infra_pod(_pod(name="llm-abc", image=image)) is None
+
 
 def _mock_k8s_client(
     has_prometheus_operator: bool = False,
@@ -75,7 +122,7 @@ class TestGpuHardwareLayer:
     def test_present_on_every_node_is_detected(self) -> None:
         analyzer = CoverageAnalyzer(_mock_k8s_client())
         report = analyzer.analyze(
-            infra_pod_counts={"dcgm_exporter": 4},
+            infra_pod_nodes={"dcgm_exporter": _nodes(4)},
             modelspecs=[],
             total_nodes=4,
         )
@@ -86,7 +133,7 @@ class TestGpuHardwareLayer:
     def test_present_on_some_nodes_is_partial(self) -> None:
         analyzer = CoverageAnalyzer(_mock_k8s_client())
         report = analyzer.analyze(
-            infra_pod_counts={"dcgm_exporter": 2},
+            infra_pod_nodes={"dcgm_exporter": _nodes(2)},
             modelspecs=[],
             total_nodes=4,
         )
@@ -94,20 +141,32 @@ class TestGpuHardwareLayer:
         assert check.status == "partial"
         assert "2/4" in check.detail
 
+    def test_counts_distinct_nodes_not_pods(self) -> None:
+        # Two device plugin pods on a one-node cluster is still 1/1 node.
+        analyzer = CoverageAnalyzer(_mock_k8s_client())
+        report = analyzer.analyze(
+            infra_pod_nodes={"nvidia_device_plugin": {"node-0", "node-0"}},
+            modelspecs=[],
+            total_nodes=1,
+        )
+        check = next(c for c in report.gpu_hardware if c.name == "NVIDIA device plugin")
+        assert check.status == "detected"
+        assert "1/1" in check.detail
+
     def test_missing_entirely_is_absent(self) -> None:
         analyzer = CoverageAnalyzer(_mock_k8s_client())
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=4)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=4)
         check = next(c for c in report.gpu_hardware if c.name == "DCGM exporter")
         assert check.status == "absent"
 
     def test_all_four_categories_present(self) -> None:
         analyzer = CoverageAnalyzer(_mock_k8s_client())
         report = analyzer.analyze(
-            infra_pod_counts={
-                "dcgm_exporter": 4,
-                "nvidia_device_plugin": 4,
-                "gpu_feature_discovery": 4,
-                "node_feature_discovery": 4,
+            infra_pod_nodes={
+                "dcgm_exporter": _nodes(4),
+                "nvidia_device_plugin": _nodes(4),
+                "gpu_feature_discovery": _nodes(4),
+                "node_feature_discovery": _nodes(4),
             },
             modelspecs=[],
             total_nodes=4,
@@ -123,7 +182,7 @@ class TestServingFrameworkLayer:
             create_test_modelspec(name="a", framework="vllm", confidence=0.9),
             create_test_modelspec(name="b", framework="vllm", confidence=0.7),
         ]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=specs, total_nodes=0)
         check = next(c for c in report.serving_framework if c.name == "vLLM")
         assert check.status == "detected"
         assert "2 deployment(s)" in check.detail
@@ -131,7 +190,7 @@ class TestServingFrameworkLayer:
 
     def test_no_vllm_is_absent(self) -> None:
         analyzer = CoverageAnalyzer(_mock_k8s_client())
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=0)
         check = next(c for c in report.serving_framework if c.name == "vLLM")
         assert check.status == "absent"
 
@@ -141,7 +200,7 @@ class TestServingFrameworkLayer:
             create_test_modelspec(name="a", framework="vllm", confidence=0.9),
             create_test_modelspec(name="b", framework="unknown", confidence=0.1),
         ]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=specs, total_nodes=0)
         names = [c.name for c in report.serving_framework]
         assert "1 unclassified pod(s)" in names
 
@@ -149,7 +208,7 @@ class TestServingFrameworkLayer:
 class TestObservabilityLayer:
     def test_no_prometheus_operator(self) -> None:
         analyzer = CoverageAnalyzer(_mock_k8s_client(has_prometheus_operator=False))
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=0)
         check = next(c for c in report.observability if c.name == "Prometheus Operator")
         assert check.status == "absent"
 
@@ -157,7 +216,7 @@ class TestObservabilityLayer:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=[])
         analyzer = CoverageAnalyzer(client)
         specs = [create_test_modelspec(name="a", framework="vllm")]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=specs, total_nodes=0)
 
         op_check = next(c for c in report.observability if c.name == "Prometheus Operator")
         assert op_check.status == "detected"
@@ -172,7 +231,7 @@ class TestObservabilityLayer:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=service_monitors)
         analyzer = CoverageAnalyzer(client)
         specs = [create_test_modelspec(name="a", framework="vllm")]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=specs, total_nodes=0)
 
         scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
         assert scrape_check.status == "detected"
@@ -183,7 +242,7 @@ class TestObservabilityLayer:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=service_monitors)
         analyzer = CoverageAnalyzer(client)
         specs = [create_test_modelspec(name="a", framework="vllm")]
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=specs, total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=specs, total_nodes=0)
 
         scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
         assert scrape_check.status == "partial"
@@ -191,28 +250,28 @@ class TestObservabilityLayer:
     def test_no_vllm_specs_skips_scrape_check(self) -> None:
         client = _mock_k8s_client(has_prometheus_operator=True, service_monitors=[])
         analyzer = CoverageAnalyzer(client)
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=0)
         names = [c.name for c in report.observability]
         assert "vLLM → Prometheus" not in names
 
     def test_otel_collector_detected_by_service_name(self) -> None:
         client = _mock_k8s_client(services=[_service("otel-collector")])
         analyzer = CoverageAnalyzer(client)
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=0)
         check = next(c for c in report.observability if c.name == "OpenTelemetry Collector")
         assert check.status == "detected"
 
     def test_otel_collector_detected_by_port(self) -> None:
         client = _mock_k8s_client(services=[_service("some-collector-service", ports=[4317])])
         analyzer = CoverageAnalyzer(client)
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=0)
         check = next(c for c in report.observability if c.name == "OpenTelemetry Collector")
         assert check.status == "detected"
 
     def test_otel_collector_absent(self) -> None:
         client = _mock_k8s_client(services=[_service("nginx", ports=[80])])
         analyzer = CoverageAnalyzer(client)
-        report = analyzer.analyze(infra_pod_counts={}, modelspecs=[], total_nodes=0)
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=[], total_nodes=0)
         check = next(c for c in report.observability if c.name == "OpenTelemetry Collector")
         assert check.status == "absent"
 
@@ -222,7 +281,7 @@ class TestCoverageReportHelpers:
         client = _mock_k8s_client(has_prometheus_operator=False)
         analyzer = CoverageAnalyzer(client)
         report: CoverageReport = analyzer.analyze(
-            infra_pod_counts={"dcgm_exporter": 4},
+            infra_pod_nodes={"dcgm_exporter": _nodes(4)},
             modelspecs=[create_test_modelspec(name="a", framework="vllm")],
             total_nodes=4,
         )

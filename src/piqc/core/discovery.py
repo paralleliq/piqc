@@ -136,12 +136,36 @@ GPU_RESOURCE_KEYS = {
 
 INFRA_POD_CATEGORIES: dict[str, tuple[list[re.Pattern], list[re.Pattern]]] = {
     # category -> (name-prefix patterns, image-substring patterns)
+    #
+    # GPU operator control plane and its operands that aren't reported on
+    # their own (validators, driver, container toolkit, MIG manager). Their
+    # images live under nvcr.io/nvidia/, which the generic ML image check
+    # would otherwise count as an unknown inference workload. Image patterns
+    # here are specific repos, so serving images from the same registry
+    # (tritonserver, NIM) don't match. Listed first so validator pod names
+    # like nvidia-device-plugin-validator aren't taken as the device plugin.
+    "gpu_operator": (
+        [
+            re.compile(r"^gpu-operator", re.IGNORECASE),
+            re.compile(r"^nvidia-[a-z-]*validator", re.IGNORECASE),
+            re.compile(r"^nvidia-container-toolkit", re.IGNORECASE),
+            re.compile(r"^nvidia-driver-daemonset", re.IGNORECASE),
+            re.compile(r"^nvidia-mig-manager", re.IGNORECASE),
+        ],
+        [
+            re.compile(r"gpu-operator", re.IGNORECASE),
+            re.compile(r"container-toolkit", re.IGNORECASE),
+            re.compile(r"k8s-mig-manager", re.IGNORECASE),
+            re.compile(r"k8s-driver-manager", re.IGNORECASE),
+            re.compile(r"nvcr\.io/nvidia/driver[:@]", re.IGNORECASE),
+        ],
+    ),
     "dcgm_exporter": (
-        [re.compile(r"^dcgm-exporter", re.IGNORECASE)],
+        [re.compile(r"^(nvidia-)?dcgm-exporter", re.IGNORECASE)],
         [re.compile(r"dcgm.exporter", re.IGNORECASE)],
     ),
     "nvidia_device_plugin": (
-        [re.compile(r"^nvidia-gpu-device-plugin", re.IGNORECASE)],
+        [re.compile(r"^nvidia-(gpu-)?device-plugin", re.IGNORECASE)],
         [
             re.compile(r"nvidia.device.plugin", re.IGNORECASE),
             re.compile(r"nvidia-device-plugin", re.IGNORECASE),
@@ -175,14 +199,24 @@ def classify_infra_pod(pod: V1Pod) -> Optional[str]:
     if pod.spec:
         containers = list(pod.spec.containers or []) + list(pod.spec.init_containers or [])
 
-    for category, (name_patterns, image_patterns) in INFRA_POD_CATEGORIES.items():
-        for pattern in name_patterns:
-            if pattern.search(pod_name):
-                return category
+    # Names first across every category, then images: gpu-feature-discovery
+    # ships in the k8s-device-plugin image, so an image-first match would
+    # count it as a second device plugin pod on the same node.
+    for category, (name_patterns, _) in INFRA_POD_CATEGORIES.items():
+        if any(p.search(pod_name) for p in name_patterns):
+            return category
+    for category, (_, image_patterns) in INFRA_POD_CATEGORIES.items():
         for container in containers:
-            for pattern in image_patterns:
-                if pattern.search(container.image or ""):
-                    return category
+            if any(p.search(container.image or "") for p in image_patterns):
+                return category
+
+    # Anything else the GPU operator says it manages.
+    labels = (pod.metadata.labels or {}) if pod.metadata else {}
+    if "gpu-operator" in {
+        labels.get("app.kubernetes.io/managed-by", "").lower(),
+        labels.get("app.kubernetes.io/component", "").lower(),
+    }:
+        return "gpu_operator"
     return None
 
 
