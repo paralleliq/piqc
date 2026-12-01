@@ -455,17 +455,30 @@ class PIQCGenerator:
 
         inference = spec.inference
 
-        # vllm.dtype (required)
-        if inference.precision:
-            facts["vllm.dtype"] = FactValue(
-                value=inference.precision,
-                source=Source(
-                    type=SourceType.K8S_API,
-                    method="container_args",
-                ),
-                data_confidence=Confidence.HIGH,
-                observed_at=self._timestamp,
-            )
+        # vllm.dtype (required) -- with no --dtype/DTYPE, vLLM runs with its
+        # own default "auto", which resolves from the model config inside the
+        # server and isn't observable here. Report "auto" rather than leave the
+        # fact missing; consumers already treat "auto" as unresolved (piqc#12).
+        # runtime.dtypeSource says whether the value was set or defaulted.
+        dtype_explicit = bool(inference.precision)
+        facts["vllm.dtype"] = FactValue(
+            value=inference.precision if dtype_explicit else "auto",
+            source=Source(
+                type=SourceType.K8S_API,
+                method="container_args" if dtype_explicit else "vllm_default",
+            ),
+            data_confidence=Confidence.HIGH if dtype_explicit else Confidence.MEDIUM,
+            observed_at=self._timestamp,
+        )
+        facts["runtime.dtypeSource"] = FactValue(
+            value="explicit" if dtype_explicit else "default",
+            source=Source(
+                type=SourceType.K8S_API,
+                method="container_args",
+            ),
+            data_confidence=Confidence.HIGH,
+            observed_at=self._timestamp,
+        )
 
         # vllm.maxModelLen (required)
         if inference.max_model_len:

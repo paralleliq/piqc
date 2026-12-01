@@ -242,6 +242,7 @@ OPTIONAL_FACTS = [
     # Alias facts for backwards compatibility
     "model.maxModelLen",
     "runtime.dtype",
+    "runtime.dtypeSource",
     "runtime.tensorParallel",
     "model.parameterCount",
     # Hardware capability facts
