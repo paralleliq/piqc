@@ -121,6 +121,9 @@ CLI_ARG_MAPPING = {
     "--kv-transfer-config": "kv_transfer_config_raw",
 }
 
+BOOLEAN_FIELDS = ("trust_remote_code", "enforce_eager", "enable_chunked_prefill")
+BOOLEAN_LITERALS = ("true", "false", "1", "0", "yes", "no")
+
 
 def derive_parallelism_strategy(
     tensor_parallel_size: Optional[int],
@@ -303,13 +306,25 @@ class VLLMCollector:
                     if parsed_value is not None:
                         values[field_name] = parsed_value
             
+            # Handle --no-flag negation (vLLM 0.8+ BooleanOptionalAction)
+            elif (
+                arg.startswith("--no-")
+                and CLI_ARG_MAPPING.get("--" + arg[5:]) in BOOLEAN_FIELDS
+            ):
+                values[CLI_ARG_MAPPING["--" + arg[5:]]] = False
+
             # Handle --flag value format
             elif arg in CLI_ARG_MAPPING:
                 field_name = CLI_ARG_MAPPING[arg]
                 
-                # Check if it's a boolean flag
-                if field_name in ("trust_remote_code", "enforce_eager", "enable_chunked_prefill"):
-                    values[field_name] = True
+                # Boolean flags: bare flag means True, but vLLM 0.6/0.7 also
+                # accept an optional value, e.g. --enable-chunked-prefill False
+                if field_name in BOOLEAN_FIELDS:
+                    if i + 1 < len(args) and args[i + 1].strip().lower() in BOOLEAN_LITERALS:
+                        values[field_name] = self._parse_value(field_name, args[i + 1])
+                        i += 1
+                    else:
+                        values[field_name] = True
                 elif i + 1 < len(args) and not args[i + 1].startswith("-"):
                     value = args[i + 1]
                     parsed_value = self._parse_value(field_name, value)
@@ -356,7 +371,7 @@ class VLLMCollector:
                 return None
         
         # Boolean fields
-        if field_name in ("trust_remote_code", "enforce_eager", "enable_chunked_prefill"):
+        if field_name in BOOLEAN_FIELDS:
             return raw_value.lower() in ("true", "1", "yes")
         
         # String fields
