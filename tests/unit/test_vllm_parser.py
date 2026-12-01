@@ -145,6 +145,43 @@ class TestVLLMCollector:
 
         assert config.enable_chunked_prefill is True
 
+    def test_boolean_flag_with_explicit_value(self) -> None:
+        """vLLM 0.6/0.7 accept an optional value after a boolean flag."""
+        collector = VLLMCollector()
+
+        config = collector.collect(
+            {}, ["--enable-chunked-prefill", "False", "--model", "test-model"]
+        )
+
+        assert config.enable_chunked_prefill is False
+        assert config.model_name == "test-model"
+
+    def test_boolean_flag_bare_before_other_flag(self) -> None:
+        collector = VLLMCollector()
+
+        config = collector.collect({}, ["--enforce-eager", "--max-model-len", "4096"])
+
+        assert config.enforce_eager is True
+        assert config.max_model_len == 4096
+
+    def test_boolean_flag_equals_false(self) -> None:
+        collector = VLLMCollector()
+
+        config = collector.collect({}, ["--enable-chunked-prefill=false"])
+
+        assert config.enable_chunked_prefill is False
+
+    def test_boolean_flag_no_prefix(self) -> None:
+        """vLLM 0.8+ uses --no-<flag> to turn a boolean off."""
+        collector = VLLMCollector()
+
+        config = collector.collect(
+            {}, ["--no-enable-chunked-prefill", "--no-enforce-eager"]
+        )
+
+        assert config.enable_chunked_prefill is False
+        assert config.enforce_eager is False
+
     def test_parse_kv_transfer_config_producer(self) -> None:
         """--kv-transfer-config is a JSON blob; kv_role/kv_connector are
         parsed out of it, not copied as a scalar."""
