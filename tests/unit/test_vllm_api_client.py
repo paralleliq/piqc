@@ -627,3 +627,25 @@ class TestKubectlExecHealth:
         assert port_from_args(["sh", "-c", "vllm serve m --port 9002"]) == 9002
         assert port_from_args(["vllm", "serve", "m"]) is None
         assert port_from_args(["--port", "$(PORT)"]) is None
+
+    def test_port_ignores_other_commands_in_sh_c(self) -> None:
+        script = "ray start --head --port=6379 && vllm serve m"
+        assert port_from_args(["sh", "-c", script]) is None
+        assert port_from_args(["sh", "-c", "vllm serve m --port 9000 && sleep 1"]) == 9000
+        assert port_from_args(["sh", "-c", "vllm serve m; ray start --port 6379"]) is None
+        assert port_from_args(["python3", "-m", "vllm.entrypoints.openai.api_server", "--port", "9001"]) == 9001
+
+    def test_ray_port_falls_back_to_common_ports(self) -> None:
+        client = self._exec_client({"8000:python3": ("200\n", "")})
+        args = ["sh", "-c", "ray start --head --port=6379 && vllm serve m"]
+        assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
+            "kubectl-exec", 8000,
+        )
+
+    def test_arg_port_tried_before_common_ports(self) -> None:
+        # --port says 9000 but nothing answers there; 8000 is still tried
+        client = self._exec_client({"8000:python3": ("200\n", "")})
+        args = ["vllm", "serve", "m", "--port", "9000"]
+        assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
+            "kubectl-exec", 8000,
+        )

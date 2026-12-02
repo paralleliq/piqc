@@ -285,10 +285,27 @@ def _scrape_twice(
 
 
 def port_from_args(args: list[str]) -> Optional[int]:
-    """Return the --port value from vLLM container args, or None."""
+    """Return the vLLM server's --port from container args, or None.
+
+    Only flags after `serve` / `...api_server` count, up to the next shell
+    separator, so `sh -c "ray start --port=6379 && vllm serve m"` isn't
+    read as 6379. Plain args with neither marker (image entrypoint is
+    `vllm serve`) are scanned from the start.
+    """
     # Split on whitespace too, so `sh -c "vllm serve ... --port 9000"` works
     tokens = [tok for arg in args for tok in arg.split()]
+    start = next(
+        (i + 1 for i, tok in enumerate(tokens) if tok == "serve" or tok.endswith("api_server")),
+        None,
+    )
+    if start is None:
+        if any(len(arg.split()) > 1 for arg in args):
+            return None
+        start = 0
+    tokens = tokens[start:]
     for i, tok in enumerate(tokens):
+        if tok in ("&&", "||", ";", "|") or tok.endswith(";"):
+            break
         if tok.startswith("--port="):
             value = tok.split("=", 1)[1]
         elif tok == "--port" and i + 1 < len(tokens):
@@ -824,8 +841,8 @@ def discover_vllm_service(
         k8s_client: Kubernetes client instance.
         namespace: Pod namespace.
         pod_name: Pod name to find service for.
-        container_args: vLLM container command/args. If they set --port,
-            only that port is tried.
+        container_args: vLLM container command/args. A --port there is
+            tried before the common ports.
 
     Returns:
         Tuple of (access_method, port) where:
@@ -833,9 +850,10 @@ def discover_vllm_service(
         - port: Port number if using kubectl-exec, None for direct HTTP
         Returns None if no accessible endpoint found.
     """
-    # The --port from the container args, else common vLLM ports
+    # The --port from the container args first, then common vLLM ports
     arg_port = port_from_args(container_args or [])
-    common_ports = [arg_port] if arg_port else [8000, 8080]
+    common_ports = [arg_port] if arg_port else []
+    common_ports += [p for p in (8000, 8080) if p != arg_port]
 
     # Try pod IP directly with common ports (works for in-cluster)
     try:
