@@ -5,6 +5,7 @@ Collects dynamic runtime data from vLLM inference servers via their
 OpenAI-compatible API and Prometheus metrics endpoints.
 """
 
+import json
 import os
 import re
 import time
@@ -30,6 +31,21 @@ def model_name_from_metrics(metrics_text: str) -> Optional[str]:
     """Return the first model_name label on a vllm metric, or None."""
     match = _MODEL_NAME_LABEL.search(metrics_text or "")
     return match.group(1) if match else None
+
+
+# /version is only a nice-to-have, so it gets a short timeout of its own.
+VERSION_TIMEOUT_SECONDS = 3
+
+
+def version_from_response(text: Optional[str]) -> Optional[str]:
+    """Return the "version" field of a vLLM /version body, or None."""
+    try:
+        version = json.loads(text or "").get("version")
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if isinstance(version, str) and version.strip():
+        return version.strip()
+    return None
 
 
 def _redact(text: str, secret: Optional[str]) -> str:
@@ -103,6 +119,7 @@ class VLLMRuntimeMetrics:
     """Complete vLLM runtime metrics from API endpoints."""
 
     loaded_model: Optional[str] = None
+    engine_version: Optional[str] = None  # from GET /version
     model_max_len: Optional[int] = None
     requests: VLLMRequestMetrics = field(default_factory=VLLMRequestMetrics)
     latency: VLLMLatencyMetrics = field(default_factory=VLLMLatencyMetrics)
@@ -406,20 +423,21 @@ class KubectlExecVLLMClient:
         self.scrape_interval = scrape_interval
         self._parser = PrometheusMetricsParser()
     
-    def _exec_curl(self, endpoint: str) -> Optional[str]:
+    def _exec_curl(self, endpoint: str, timeout: Optional[int] = None) -> Optional[str]:
         """Execute HTTP request inside pod via kubectl exec.
 
         Uses python3 urllib — always available in vLLM containers since
         vLLM is Python-based. Falls back to curl if python3 is not found.
         """
         url = f"http://localhost:{self.port}{endpoint}"
+        timeout = timeout or self.timeout
 
         # Try python3 first — guaranteed in any vLLM container
         try:
             python_cmd = (
                 "import urllib.request; "
                 "print(urllib.request.urlopen("
-                f'"{url}", timeout={self.timeout}'
+                f'"{url}", timeout={timeout}'
                 ").read().decode())"
             )
             stdout, stderr = self.k8s_client.exec_in_pod(
@@ -438,7 +456,7 @@ class KubectlExecVLLMClient:
             stdout, stderr = self.k8s_client.exec_in_pod(
                 pod_name=self.pod_name,
                 namespace=self.namespace,
-                command=["curl", "-s", "-m", str(self.timeout), url],
+                command=["curl", "-s", "-m", str(timeout), url],
                 container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
@@ -472,6 +490,20 @@ class KubectlExecVLLMClient:
             logger.debug("/v1/models did not return JSON, will use /metrics labels")
             return []
     
+    def get_version(self) -> Optional[str]:
+        """Get the vLLM version from /version via kubectl exec, or None.
+
+        _exec_curl already turns exec failures into None; a body that isn't
+        a JSON object gives None in version_from_response.
+        """
+        try:
+            return version_from_response(
+                self._exec_curl("/version", timeout=min(self.timeout, VERSION_TIMEOUT_SECONDS))
+            )
+        except (ValueError, TypeError) as e:
+            logger.debug(f"/version via kubectl exec failed: {e}")
+            return None
+
     def get_metrics_raw(self) -> str:
         """Get raw Prometheus metrics via kubectl exec."""
         result = self._exec_curl("/metrics")
@@ -490,6 +522,7 @@ class KubectlExecVLLMClient:
             return metrics
         
         metrics.health_status = "healthy"
+        metrics.engine_version = self.get_version()
         
         # Get model info
         models = self.get_models()
@@ -527,6 +560,7 @@ class VLLMAPIClient:
     Collects runtime metrics from vLLM servers including:
     - Model information via /v1/models
     - Health status via /health
+    - Engine version via /version
     - Prometheus metrics via /metrics
     """
 
@@ -534,6 +568,7 @@ class VLLMAPIClient:
     METRICS_ENDPOINT = "/metrics"
     MODELS_ENDPOINT = "/v1/models"
     HEALTH_ENDPOINT = "/health"
+    VERSION_ENDPOINT = "/version"
 
     def __init__(
         self,
@@ -600,6 +635,26 @@ class VLLMAPIClient:
             logger.warning(f"Failed to get models: {_redact(str(e), self._api_key)}")
             return []
 
+    def get_version(self) -> Optional[str]:
+        """
+        Get the vLLM version from /version.
+
+        Returns:
+            The version string (e.g. "0.34.0"), or None if it can't be read.
+        """
+        try:
+            response = requests.get(
+                f"{self.base_url}{self.VERSION_ENDPOINT}",
+                timeout=min(self.timeout, VERSION_TIMEOUT_SECONDS),
+            )
+            if response.status_code != 200:
+                return None
+            return version_from_response(response.text)
+        except (requests.exceptions.RequestException, ValueError, TypeError) as e:
+            # ValueError also covers bad URLs and undecodable bodies
+            logger.debug(f"/version failed: {e}")
+            return None
+
     def get_metrics_raw(self) -> str:
         """
         Get raw Prometheus metrics text.
@@ -633,6 +688,7 @@ class VLLMAPIClient:
             return metrics
 
         metrics.health_status = "healthy"
+        metrics.engine_version = self.get_version()
 
         # Get model info
         models = self.get_models()

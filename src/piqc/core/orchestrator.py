@@ -64,6 +64,8 @@ class UnallocatedNodeInfo:
     total_gpus: int      # total GPU capacity on the node
     allocated_gpus: int  # GPUs claimed by running pods
     unallocated_gpus: int
+    # "spot" | "on-demand" from node labels; None when the labels don't say.
+    capacity_type: Optional[str] = None
 
 
 @dataclass
@@ -101,6 +103,8 @@ class FragmentedNodeInfo:
     allocated_gpus: int
     stranded_gpus: int        # free GPUs that cannot fit any known model
     min_model_gpus_needed: int  # smallest GPU footprint seen in the cluster
+    # "spot" | "on-demand" from node labels; None when the labels don't say.
+    capacity_type: Optional[str] = None
 
 
 @dataclass
@@ -115,6 +119,49 @@ class WorkloadPlacement:
 
     node_count: int
     node_gpu_count: Optional[int]  # None if no pod's node could be resolved
+    # "spot" if any of the deployment's pods runs on a spot node,
+    # "on-demand" if all of them run on nodes known to be on-demand, else
+    # None (a node couldn't be looked up or its labels don't say).
+    capacity_type: Optional[str] = None
+
+
+# Capacity labels and the values that mean spot / on-demand. Values are
+# compared case-insensitively (EKS uses "SPOT" / "ON_DEMAND").
+_CAPACITY_LABELS: dict[str, tuple[set[str], set[str]]] = {
+    # label: (spot values, on-demand values)
+    "cloud.google.com/gke-spot": ({"true"}, set()),
+    "cloud.google.com/gke-preemptible": ({"true"}, set()),
+    "eks.amazonaws.com/capacityType": ({"spot"}, {"on_demand"}),
+    "karpenter.sh/capacity-type": ({"spot"}, {"on-demand"}),
+    "kubernetes.azure.com/scalesetpriority": ({"spot"}, set()),
+    "node.kubernetes.io/lifecycle": ({"spot"}, {"normal", "on-demand"}),  # kops / eksctl
+    "spotinst.io/node-lifecycle": ({"spot"}, {"od"}),  # Spot Ocean
+}
+
+# Labels every node of a managed node pool carries. Those providers always
+# add their spot label to spot nodes, so a pool node without one is on-demand.
+_MANAGED_POOL_LABELS = (
+    "cloud.google.com/gke-nodepool",  # GKE
+    "kubernetes.azure.com/agentpool",  # AKS
+)
+
+
+def capacity_type_from_labels(labels: Optional[dict[str, str]]) -> Optional[str]:
+    """"spot" or "on-demand" from the node's labels, or None when they don't
+    say. "on-demand" needs positive evidence: a capacity label with an
+    on-demand value, or a GKE/AKS pool node with no spot label. An unknown
+    node is left unset rather than reported as on-demand."""
+    labels = labels or {}
+    on_demand = False
+    for key, (spot_values, on_demand_values) in _CAPACITY_LABELS.items():
+        value = str(labels.get(key, "")).lower()
+        if value in spot_values:
+            return "spot"
+        if value in on_demand_values:
+            on_demand = True
+    if on_demand or any(key in labels for key in _MANAGED_POOL_LABELS):
+        return "on-demand"
+    return None
 
 
 def _uses_gpu_without_request(pod) -> bool:
@@ -650,6 +697,7 @@ class ScanOrchestrator:
         # Collect runtime metrics via vLLM API
         runtime_state: Optional[RuntimeState] = None
         has_runtime_metrics = False
+        engine_version: Optional[str] = None  # from the engine's own /version
         
         if self.enable_runtime_collection and deployment.framework == "vllm":
             for pod_name in deployment.pod_names[:1]:
@@ -685,6 +733,7 @@ class ScanOrchestrator:
 
                         if vllm_metrics.api_available:
                             has_runtime_metrics = True
+                            engine_version = vllm_metrics.engine_version
                             runtime_state = RuntimeState(
                                 collection_method=collection_method,
                                 vllm=VLLMRuntimeState(
@@ -766,7 +815,7 @@ class ScanOrchestrator:
             model=model_info,
             engine=EngineInfo(
                 name=deployment.framework,
-                version=None,
+                version=engine_version,
                 framework=None,
                 detection_confidence=deployment.confidence,
             ),
@@ -885,7 +934,12 @@ class ScanOrchestrator:
             nodes = []
 
         node_gpu_totals: dict[str, int] = {}
+        node_capacity_types: dict[str, Optional[str]] = {}
         for node in nodes:
+            if node.metadata and node.metadata.name:
+                node_capacity_types[node.metadata.name] = capacity_type_from_labels(
+                    node.metadata.labels
+                )
             if not node.status or not node.status.allocatable:
                 continue
             total_gpus = int(node.status.allocatable.get("nvidia.com/gpu", "0"))
@@ -909,9 +963,20 @@ class ScanOrchestrator:
             # on rather than an arbitrary one).
             most_common_node = Counter(node_names).most_common(1)[0][0]
 
+            # Any replica on spot makes the workload preemptible, and its
+            # on-demand price only an upper bound, so one spot node is enough.
+            # On-demand only if every node is known to be on-demand.
+            capacity_types = {node_capacity_types.get(n) for n in node_names}
+            capacity_type = None
+            if "spot" in capacity_types:
+                capacity_type = "spot"
+            elif capacity_types == {"on-demand"}:
+                capacity_type = "on-demand"
+
             placements[f"{deployment.namespace}/{deployment.name}"] = WorkloadPlacement(
                 node_count=len(set(node_names)),
                 node_gpu_count=node_gpu_totals.get(most_common_node),
+                capacity_type=capacity_type,
             )
 
         return placements
@@ -993,6 +1058,7 @@ class ScanOrchestrator:
                         total_gpus=total_gpus,
                         allocated_gpus=allocated,
                         unallocated_gpus=free,
+                        capacity_type=capacity_type_from_labels(labels),
                     )
                 )
 
@@ -1073,6 +1139,7 @@ class ScanOrchestrator:
                         allocated_gpus=node.allocated_gpus,
                         stranded_gpus=node.unallocated_gpus,
                         min_model_gpus_needed=min_model_gpus,
+                        capacity_type=node.capacity_type,
                     )
                 )
                 logger.debug(

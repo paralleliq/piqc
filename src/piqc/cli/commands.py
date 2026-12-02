@@ -463,6 +463,7 @@ def scan(
             TableGenerator(console).print_waste_summary(
                 [], gpu_cost, result.unallocated_nodes, node_cost,
                 result.fragmented_nodes, result.pending_gpu_pods,
+                result.workload_placements,
             )
 
         if output_format == "table":
@@ -475,6 +476,7 @@ def scan(
                 node_cost_override=node_cost,
                 fragmented_nodes=result.fragmented_nodes,
                 pending_gpu_pods=result.pending_gpu_pods,
+                workload_placements=result.workload_placements,
             )
         
         elif output_format == "yaml" and result.modelspecs:

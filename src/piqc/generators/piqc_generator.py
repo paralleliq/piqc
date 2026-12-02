@@ -7,6 +7,7 @@ with full provenance tracking and error reporting.
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -42,6 +43,22 @@ logger = get_logger(__name__)
 # obs.rps.avg is MEDIUM confidence only when at least this many requests
 # finished in the scrape window; fewer gives a coarse rate (LOW).
 MIN_COMPLETIONS_FOR_RPS = 5
+
+
+# An image tag that names a version: v0.34.0, 0.34.0, 0.34.0-cu128,
+# 0.6.3.post1. Tags like latest, nightly, main or a sha don't match.
+_VERSION_TAG = re.compile(r"^v?\d+\.\d+(\.\d+)*([.+-]?[A-Za-z0-9][A-Za-z0-9.+_-]*)?$")
+
+
+def version_from_image_tag(tag: Optional[str]) -> Optional[str]:
+    """Return the tag as a version if it looks like one, else None.
+
+    A leading "v" is dropped so it reads like vLLM's /version (v0.34.0 ->
+    0.34.0); suffixes like -cu128 or .post1 are kept.
+    """
+    if not tag or not _VERSION_TAG.match(tag):
+        return None
+    return tag[1:] if tag.startswith("v") else tag
 
 
 class PIQCGenerator:
@@ -190,6 +207,14 @@ class PIQCGenerator:
                 observed_at=self._timestamp,
             ),
         }
+        # Left out when the node's labels don't say spot or on-demand.
+        if node.capacity_type is not None:
+            facts["hardware.capacityType"] = FactValue(
+                value=node.capacity_type,
+                source=Source(type=SourceType.K8S_API, method="node_labels"),
+                data_confidence=Confidence.HIGH,
+                observed_at=self._timestamp,
+            )
 
         return WorkloadObject(
             workload_id=workload_id,
@@ -361,10 +386,22 @@ class PIQCGenerator:
                 observed_at=self._timestamp,
             )
 
-        # runtime.engineVersion (optional)
-        if spec.kubernetes.image_tag:
+        # runtime.engineVersion (optional). The engine's own /version first;
+        # the image tag only when it is a version (not latest, nightly, a sha).
+        tag_version = version_from_image_tag(spec.kubernetes.image_tag)
+        if spec.engine.version:
             facts["runtime.engineVersion"] = FactValue(
-                value=spec.kubernetes.image_tag,
+                value=spec.engine.version,
+                source=Source(
+                    type=SourceType.HTTP_METRICS,
+                    method="GET /version",
+                ),
+                data_confidence=Confidence.HIGH,
+                observed_at=self._timestamp,
+            )
+        elif tag_version:
+            facts["runtime.engineVersion"] = FactValue(
+                value=tag_version,
                 source=Source(
                     type=SourceType.K8S_API,
                     method="container_image_tag",
@@ -1296,7 +1333,9 @@ class PIQCGenerator:
         workload_placements: dict[str, WorkloadPlacement],
     ) -> None:
         """placement.nodeCount / node.gpuCount -- tensor_parallel_cross_node_v1's
-        two facts, from Orchestrator._analyze_workload_placement(). Looked
+        two facts -- and hardware.capacityType ("spot" if any of the
+        workload's pods is on a spot node), from
+        Orchestrator._analyze_workload_placement(). Looked
         up by "namespace/name" since the WorkloadPlacement was computed
         against the InferenceDeployment this ModelSpec came from, not the
         spec itself (see that method's own docstring for why).
@@ -1320,6 +1359,13 @@ class PIQCGenerator:
             facts["node.gpuCount"] = FactValue(
                 value=placement.node_gpu_count,
                 source=Source(type=SourceType.K8S_API, method="node_status"),
+                data_confidence=Confidence.HIGH,
+                observed_at=self._timestamp,
+            )
+        if placement.capacity_type is not None:
+            facts["hardware.capacityType"] = FactValue(
+                value=placement.capacity_type,
+                source=Source(type=SourceType.K8S_API, method="node_labels"),
                 data_confidence=Confidence.HIGH,
                 observed_at=self._timestamp,
             )
