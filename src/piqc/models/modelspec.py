@@ -360,6 +360,12 @@ class VLLMRuntimeState(BaseModel):
         description="Finished requests per second between two /metrics scrapes "
         "(rate of vllm:request_success_total). None when it can't be measured.",
     )
+    requests_finished_in_window: Optional[int] = Field(
+        None,
+        alias="requestsFinishedInWindow",
+        description="Requests that finished between the two /metrics scrapes "
+        "requests_per_sec was computed from.",
+    )
     generation_tokens_p50: Optional[float] = Field(
         None,
         alias="generationTokensP50",

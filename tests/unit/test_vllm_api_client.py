@@ -413,6 +413,7 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 
         assert metrics.requests.running == 24
         assert metrics.requests.requests_per_second == pytest.approx(1.6)
+        assert metrics.requests.requests_finished_in_window == 8
 
     @patch.object(VLLMAPIClient, "get_health")
     @patch.object(VLLMAPIClient, "get_models")
@@ -435,6 +436,8 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 
         assert metrics.requests.running == 24
         assert metrics.requests.requests_per_second is None
+        assert metrics.requests.requests_finished_in_window is None
+
     def _populate(self, text: str) -> VLLMRuntimeMetrics:
         client = VLLMAPIClient("http://localhost:8000")
         metrics = VLLMRuntimeMetrics()

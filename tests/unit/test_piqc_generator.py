@@ -73,6 +73,9 @@ def create_test_modelspec(
     generation_tokens_p50: float | None = None,
     generation_tokens_p95: float | None = None,
     requests_per_sec: float | None = None,
+    requests_finished_in_window: int | None = None,
+    requests_running: int = 5,
+    requests_waiting: int = 2,
 ) -> ModelSpec:
     """Create a test ModelSpec with configurable parameters."""
     runtime_state = None
@@ -81,8 +84,8 @@ def create_test_modelspec(
             collection_method="vllm-api",
             vllm=VLLMRuntimeState(
                 loaded_model=model_name,
-                requests_running=5,
-                requests_waiting=2,
+                requests_running=requests_running,
+                requests_waiting=requests_waiting,
                 gpu_cache_usage_percent=45.5,
                 generation_tokens_per_sec=150.5,
                 prompt_tokens_per_sec=45.2,
@@ -91,6 +94,7 @@ def create_test_modelspec(
                 generation_tokens_p50=generation_tokens_p50,
                 generation_tokens_p95=generation_tokens_p95,
                 requests_per_sec=requests_per_sec,
+                requests_finished_in_window=requests_finished_in_window,
                 api_available=True,
                 health_status="healthy",
                 collection_timestamp="2024-01-01T00:00:00Z",
@@ -791,9 +795,11 @@ class TestRuntimeMetrics:
 
     def test_rps_avg_is_request_rate_not_concurrency(self) -> None:
         """obs.rps.avg is the measured request rate, not running + waiting (#81)."""
-        facts = self._facts(create_test_modelspec(include_runtime=True, requests_per_sec=1.6))
+        facts = self._facts(create_test_modelspec(
+            include_runtime=True, requests_per_sec=1.6, requests_finished_in_window=8))
         assert facts["obs.rps.avg"]["value"] == 1.6
         assert facts["obs.rps.avg"]["units"] == "requests/s"
+        assert facts["obs.rps.avg"]["dataConfidence"] == "medium"
         # Concurrency is still reported on its own facts
         assert facts["obs.vllm.requestsRunning"]["value"] == 5
         assert facts["obs.vllm.requestsWaiting"]["value"] == 2
@@ -804,9 +810,27 @@ class TestRuntimeMetrics:
         assert "obs.rps.avg" not in facts
 
     def test_rps_avg_zero_when_idle(self) -> None:
-        """A measured rate of 0 (no requests finished in the window) is reported."""
-        facts = self._facts(create_test_modelspec(include_runtime=True, requests_per_sec=0.0))
+        """Nothing finished and nothing in flight: a real 0 is reported."""
+        facts = self._facts(create_test_modelspec(
+            include_runtime=True, requests_per_sec=0.0, requests_finished_in_window=0,
+            requests_running=0, requests_waiting=0))
         assert facts["obs.rps.avg"]["value"] == 0.0
+        assert facts["obs.rps.avg"]["dataConfidence"] == "medium"
+
+    def test_rps_avg_absent_when_none_finished_but_running(self) -> None:
+        """Long requests in flight but none finished in the window: rate is
+        unknown, not 0, so the fact is left out."""
+        facts = self._facts(create_test_modelspec(
+            include_runtime=True, requests_per_sec=0.0, requests_finished_in_window=0,
+            requests_running=24, requests_waiting=0))
+        assert "obs.rps.avg" not in facts
+
+    def test_rps_avg_low_confidence_with_few_completions(self) -> None:
+        """Fewer than MIN_COMPLETIONS_FOR_RPS finished: rate is coarse, LOW."""
+        facts = self._facts(create_test_modelspec(
+            include_runtime=True, requests_per_sec=0.4, requests_finished_in_window=2))
+        assert facts["obs.rps.avg"]["value"] == 0.4
+        assert facts["obs.rps.avg"]["dataConfidence"] == "low"
 
     def test_extract_vllm_kv_cache_usage(self) -> None:
         """Test obs.vllm.kvCacheUsagePct from runtime state."""

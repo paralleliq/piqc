@@ -39,6 +39,10 @@ from piqc.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# obs.rps.avg is MEDIUM confidence only when at least this many requests
+# finished in the scrape window; fewer gives a coarse rate (LOW).
+MIN_COMPLETIONS_FOR_RPS = 5
+
 
 class PIQCGenerator:
     """
@@ -1084,14 +1088,21 @@ class PIQCGenerator:
             # /metrics scrapes (rate of vllm:request_success_total). Left out
             # when no rate could be measured; concurrency is already in
             # obs.vllm.requestsRunning / obs.vllm.requestsWaiting.
-            if vllm.requests_per_sec is not None:
+            # The short window only sees whole completions, so: none finished
+            # while requests are in flight means unknown (long requests), not
+            # 0; a few finished gives a rough rate (LOW).
+            finished = vllm.requests_finished_in_window
+            in_flight = (vllm.requests_running or 0) + (vllm.requests_waiting or 0)
+            if vllm.requests_per_sec is not None and not (finished == 0 and in_flight > 0):
+                idle = finished == 0 and in_flight == 0
+                enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_RPS
                 facts["obs.rps.avg"] = FactValue(
                     value=vllm.requests_per_sec,
                     source=Source(
                         type=SourceType.HTTP_METRICS,
                         method="GET /metrics",
                     ),
-                    data_confidence=Confidence.MEDIUM,
+                    data_confidence=Confidence.MEDIUM if idle or enough else Confidence.LOW,
                     observed_at=vllm.collection_timestamp or self._timestamp,
                     units="requests/s",
                 )
