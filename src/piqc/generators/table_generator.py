@@ -542,13 +542,20 @@ class TableGenerator:
             dark_gpu_count += node.unallocated_gpus
 
         # Category 3: tier misplacement (model on a higher GPU tier than required)
+        # Only the used fraction counts: the idle fraction is already in idle_day,
+        # so counting misplacement on it too would bill the same GPU-hours twice.
         misplaced_day = 0.0
         misplaced_count = 0
         for spec in modelspecs:
             is_misplaced, waste, _ = self._compute_misplacement(spec, gpu_cost_override)
             if is_misplaced and waste is not None:
-                misplaced_day += waste
-                misplaced_count += 1
+                utilizations = [g.utilization for g in spec.resources.gpus if g.utilization is not None]
+                if utilizations:
+                    avg_util = sum(utilizations) / len(utilizations)
+                    waste *= min(1.0, max(0.0, avg_util / 100.0))
+                if waste > 0:
+                    misplaced_day += waste
+                    misplaced_count += 1
 
         # Category 4: fragmented GPU slots (stranded, cannot fit any model)
         frag_day = 0.0
