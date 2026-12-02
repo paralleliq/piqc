@@ -436,8 +436,10 @@ def scan(
             console.print(f"       ... and {len(result.warnings) - 10} more")
         console.print()
     
-    # Generate output
-    if result.modelspecs:
+    # Generate output. Idle GPU nodes and pending GPU pods are waste worth
+    # reporting and bundling even when no inference deployment is running.
+    has_gpu_findings = bool(result.unallocated_nodes or result.pending_gpu_pods)
+    if result.modelspecs or has_gpu_findings:
         # Show hint for unknown-runtime deployments
         unknown = [s for s in result.modelspecs if s.engine.name == "unknown"]
         if unknown:
@@ -459,7 +461,7 @@ def scan(
                 pending_gpu_pods=result.pending_gpu_pods,
             )
         
-        elif output_format == "yaml":
+        elif output_format == "yaml" and result.modelspecs:
             yaml_gen = YAMLGenerator()
             if combined:
                 output_file = f"{output}/modelspecs.yaml"
@@ -472,7 +474,7 @@ def scan(
                 console.print(f"       Directory: {output}")
                 console.print(f"       Files: {len(files)} ModelSpec file(s)")
         
-        elif output_format == "json":
+        elif output_format == "json" and result.modelspecs:
             json_gen = JSONGenerator()
             if combined:
                 output_file = f"{output}/modelspecs.json"
