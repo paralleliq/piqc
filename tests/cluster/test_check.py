@@ -45,20 +45,66 @@ def test_sglang_misdetected_as_vllm_fails(tmp_path, capsys):
     assert _lines(capsys)[0].startswith("FAIL: sglang not detected as vllm")
 
 
-def test_sglang_absent_is_pass_plus_inconclusive(tmp_path, capsys):
+def test_sglang_absent_is_inconclusive(tmp_path, capsys):
     b = _bundle(tmp_path, [])
     check.check_sglang(b)
     out = _lines(capsys)
-    assert out[0].startswith("PASS") and out[1].startswith("INCONCLUSIVE")
+    assert out[0].startswith("INCONCLUSIVE: sglang not detected as vllm") and out[1].startswith("INCONCLUSIVE")
 
 
-def test_ray_port_must_be_8000(tmp_path, capsys):
+def test_sglang_unknown_engine_passes(tmp_path, capsys):
+    b = _bundle(tmp_path, [_w("ns/inference/deployment/sglang", **{"runtime.engineType": "unknown"})])
+    check.check_sglang(b)
+    assert _lines(capsys)[0].startswith("PASS: sglang not detected as vllm")
+
+
+def test_ray_wrong_port_fails(tmp_path, capsys):
+    # what a #68 regression looks like: vLLM not reached, so no obs.vllm.* facts
     b = _bundle(tmp_path, [_w("ns/inference/deployment/vllm-ray", **{
         "runtime.engineType": "vllm", "endpoint.httpPort": 6379})])
-    check.check_ray(b)
+    check.check_ray(b, "vllm-ray", "8100", "6379")
+    out = "\n".join(_lines(capsys))
+    assert "FAIL: ray: http port" in out
+    assert "FAIL: ray: runtime metrics" in out
+
+
+def test_ray_right_port_passes(tmp_path, capsys):
+    b = _bundle(tmp_path, [_w("ns/inference/deployment/vllm-ray", **{
+        "runtime.engineType": "vllm", "endpoint.httpPort": 8100, "obs.vllm.requestsRunning": 0})])
+    check.check_ray(b, "vllm-ray", "8100", "6379")
     out = _lines(capsys)
-    assert "FAIL: ray: http port" in "\n".join(out)
-    assert "FAIL: ray: runtime metrics" in "\n".join(out)
+    assert len(out) == 3 and all(line.startswith("PASS") for line in out)
+
+
+def test_detect_port_must_match_exactly(tmp_path, capsys):
+    b = _bundle(tmp_path, [_w("ns/inference/deployment/vllm", **{
+        "runtime.engineType": "vllm", "model.name": "Qwen/Qwen2.5-0.5B-Instruct",
+        "hardware.gpuType": "L4", "endpoint.httpPort": 8080, "obs.vllm.note": "8000"})])
+    check.check_detect(b)
+    assert _lines(capsys)[0].startswith("FAIL: detect vllm")
+
+
+def _run_cli(*args):
+    import subprocess
+    import sys
+    return subprocess.run([sys.executable, str(Path(check.__file__)), *args],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_missing_bundle_is_fail(tmp_path):
+    assert _run_cli("detect", str(tmp_path / "nope.json")).startswith("FAIL: detect -- bundle missing")
+
+
+def test_unparseable_bundle_is_fail(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text("Traceback (most recent call last):")
+    assert _run_cli("tp2", str(p)).startswith("FAIL: tp2 -- bundle missing or unparseable")
+
+
+def test_checker_crash_is_inconclusive(tmp_path):
+    p = tmp_path / "b.json"
+    p.write_text("{}")
+    assert _run_cli("dcgm", str(p), "not-a-number").splitlines()[-1].startswith("INCONCLUSIVE: dcgm -- checker error")
 
 
 def test_cronjob_reads_receiver_log(tmp_path, capsys):

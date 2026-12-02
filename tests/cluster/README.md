@@ -23,15 +23,20 @@ They always run in this order, whatever order you list them in:
 |---|---|---|
 | `base` | vLLM (Qwen2.5-0.5B, small KV cache) on 1 L4 | vLLM detected with model, port and GPU type; `obs.vllm.kvCacheUsagePct` is a 0-100 percent and matches vLLM's own `/metrics` under 24 concurrent requests; a Pending second replica is reported per pod; the idle L4 is reported on its node workload; `--aggregate` and `--no-logs` are rejected; the helm chart renders without them |
 | `sglang` | an SGLang server (`lmsysorg/sglang`), then a vLLM server whose args mention "sglang" | SGLang is not reported as vLLM; the vLLM server is still vLLM (#76). piqc does not detect SGLang as its own engine yet (#8), so `runtime.engineType == sglang` is reported INCONCLUSIVE until it does |
-| `ray` | vLLM started as `ray start --head --port=6379 && vllm serve ...` in one `sh -c` | detected as vLLM, `endpoint.httpPort` is 8000, and `obs.vllm.*` facts exist, so piqc reached vLLM on 8000 and did not take Ray's `--port` (#68) |
+| `ray` | vLLM started as `ray start --head --port=6379 && vllm serve ... --port 8100` in one `sh -c` | detected as vLLM, `endpoint.httpPort` is 8100, and `obs.vllm.*` facts exist. 8100 is on purpose: if piqc took Ray's `--port` (#68) it would fall back to 8000/8080, find nothing, and report no `obs.vllm.*` |
 | `cronjob` | piqc via the helm chart, a dummy API key Secret, and a small in-cluster HTTP receiver as `pushUrl` | a Job created from the CronJob completes, and the receiver got `POST /v1/ingest` with the Bearer key and a bundle containing the vLLM workload |
 | `dcgm` | NVIDIA dcgm-exporter (DaemonSet + Service `dcgm-exporter`) and piqc running in-cluster from this checkout | `obs.gpu.smActivePct` / `tensorActivePct` / `dramActivePct` on the vLLM workload, in 0-100, nonzero under load; the scan takes at most `DCGM_MAX_SCAN_S` (default 120 s, the chart's `activeDeadlineSeconds`) |
 | `spot` | the base vLLM | `hardware.capacityType` is `spot` (or `on-demand`, from the node's `cloud.google.com/gke-spot` label) on the vLLM workload and on the idle node workload. **Needs the PR that adds `hardware.capacityType` (#80); fails on a piqc without it** |
 | `tp2` | vLLM with `--tensor-parallel-size 2` on one g2-standard-24 (2 L4s) | `runtime.tensorParallel` and `vllm.tensorParallelSize` are 2, `deployment.parallelismStrategy` is `tensor`, `hardware.gpuCount` is 2, `placement.nodeCount` is 1 |
 
-Only `base` has been run end to end (7/7 PASS on a spot L4, 2026-12-02). The
-other scenarios are written and statically checked but have not run on a
-real cluster yet, so expect to fix setup details the first time each runs.
+The `base` flow passed 7/7 on a spot L4 on 2026-12-02, run as a local script
+before it was moved here. This port of it, and every other scenario, has not
+run on a real cluster yet: they are written and statically checked only, so
+expect to fix setup details the first time each runs.
+
+If no L4 can be found, or the base vLLM never starts, later scenarios that
+need the same thing are skipped (INCONCLUSIVE) instead of repeating a 48 min
+search or a 45 min rollout.
 
 ### Why the setup looks the way it does
 
@@ -56,14 +61,16 @@ real cluster yet, so expect to fix setup details the first time each runs.
 
 ## Prerequisites
 
-- `gcloud` (with `gke-gcloud-auth-plugin`), `kubectl`, `helm`, `python3`.
+- `bash` (the stock macOS bash 3.2 works), `gcloud` (with `gke-gcloud-auth-plugin`), `kubectl`, `helm`, `python3`.
 - `poetry`, with `poetry install` done in the repo root. Without poetry the
   script falls back to `PYTHONPATH=src python3 -m piqc`, which needs piqc's
   dependencies installed in that python.
 - A Google account with `roles/container.admin` and
   `roles/iam.serviceAccountUser` on the project, and the Kubernetes Engine and
   Compute Engine APIs enabled.
-- L4 quota in the region: at least 1 for every scenario except `tp2`, which needs 2.
+- GPU quota. Any of these can cap a run: `NVIDIA_L4_GPUS` (regional, on-demand),
+  `PREEMPTIBLE_NVIDIA_L4_GPUS` (regional, used by spot nodes) and `GPUS_ALL_REGIONS`
+  (project-wide). Every scenario needs 1 L4 except `tp2`, which needs 2.
 
 ## Usage
 
@@ -100,24 +107,34 @@ Do not edit `run.sh` while it runs: bash reads the file as it goes.
 
 ## Cost and time
 
-Rough, from one real `base` run plus estimates for the rest. Spot prices move,
-so check current GPU pricing before a long run.
+All estimates, not measurements. Spot prices move, so check current GPU
+pricing before a long run.
 
 | Scenario | Time | Cost |
 |---|---|---|
-| `base` | about 1 h including cluster create, the L4 and the image pull | $2-5 on spot (measured once) |
-| `sglang`, `ray`, `cronjob`, `dcgm`, `spot` | each adds about 10-30 min on the same L4 (SGLang's image pull is the slowest) | estimate: same hourly rate as `base` |
-| `tp2` | about 30 min: a new pool, a new node and a new image pull | estimate: a g2-standard-24 costs several times a g2-standard-4 per hour |
+| `base` | about 1 h including cluster create, the L4 and the image pull | roughly $2-5 on spot |
+| `sglang`, `ray`, `cronjob`, `dcgm`, `spot` | each adds about 10-30 min on the same L4 (SGLang's image pull is the slowest) | same hourly rate as `base` |
+| `tp2` | about 30 min: a new pool, a new node and a new image pull | a g2-standard-24 costs several times a g2-standard-4 per hour |
 
 The cluster's control plane and CPU node cost a little even with no GPU.
-If a run is interrupted hard (kill -9, laptop sleep), the cleanup trap may not
-run: check `gcloud container clusters list --project $PROJECT` afterwards.
 
 ## Cleanup
 
-On exit, even after a failure or Ctrl-C, the script deletes the cluster
-(unless `KEEP=1`). If the delete itself fails it prints
-`ABORT: !!! DELETE FAILED` with the cluster name; delete it by hand:
+On exit, including after a failure or Ctrl-C, the script deletes the cluster
+(unless `KEEP=1`). It first waits for any GKE operation still running on the
+cluster (a pool create cut off by Ctrl-C, say), then tries the delete up to 5
+times, a minute apart; "not found" counts as deleted. A Ctrl-C during the
+create itself still deletes the half-made cluster. A second Ctrl-C during
+cleanup is ignored so it can't cut the delete short.
+
+It refuses to start if a cluster with the same name already exists, so it
+never deletes a cluster it didn't create.
+
+What it can't cover: `kill -9`, a closed terminal or a laptop going to sleep
+skip the trap. After those, check `gcloud container clusters list --project <project>`.
+
+If every delete attempt fails it prints `ABORT: cluster delete failed` and a
+loud `DELETE <cluster> BY HAND` line; delete it with:
 
 ```bash
 gcloud container clusters delete <cluster> --region us-central1 --project <project> --account <account>
@@ -138,10 +155,15 @@ passed 7 / failed 0 / inconclusive 0 / aborted 0
 
 - `PASS`: piqc reported what the check expects.
 - `FAIL`: piqc reported something wrong, or a scenario's setup failed (`<scenario> setup`).
-  Setup failures save `diag-<scenario>.txt` (nodes, pods, events, logs).
+  Setup failures save `diag-<scenario>.txt` (nodes, pods, events, logs). A missing
+  or unreadable `piqc-facts.json` (piqc crashed) is a FAIL too.
 - `INCONCLUSIVE`: the check couldn't decide (no GPU in stock, load too light,
-  a feature piqc doesn't have yet). Not a piqc failure, but not a pass either.
-- `ABORT`: the run stopped (cluster create failed, or the cluster delete failed).
+  a feature piqc doesn't have yet, a crash in `check.py` itself). Not a piqc
+  failure, but not a pass either.
+- `INFO`: context, not counted (which node and capacity type a run got, or GKE
+  managed DCGM already running next to the exporter the `dcgm` scenario deploys).
+- `ABORT`: the run or a scenario stopped: cluster create or delete failed, or
+  `tp2` found a GPU pool it couldn't delete (it won't create a second one on a 2-L4 quota).
 
 The script exits non-zero if there is any FAIL or ABORT. Each scan's raw output
 and `piqc-facts.json` are in `$OUT/<step>/` and `$OUT/<step>-scan.txt`, so a

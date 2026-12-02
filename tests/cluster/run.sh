@@ -58,7 +58,7 @@ export CLOUDSDK_CORE_ACCOUNT="$ACCOUNT" CLOUDSDK_CORE_PROJECT="$PROJECT"
 export PIQC_NO_LEAD_CAPTURE=1
 G=(--account "$ACCOUNT" --project "$PROJECT")
 
-L4_POOL= L4_NODE= L4_MACHINE= L4_COUNT=0 PF= LOAD= CREATED=0 CHART=0 RUNNER=0
+L4_POOL= L4_NODE= L4_MACHINE= L4_COUNT=0 PF= LOAD= CREATED=0 CREATING=0 CHART=0 RUNNER=0
 
 # ------------------------------------------------------------- helpers
 
@@ -85,16 +85,50 @@ diag() { # save what the cluster knows before it gets deleted
 }
 setup_fail() { line FAIL "$1 setup" "$2"; diag "$1"; }
 
+wait_cluster_ops() { # let running GKE operations on the cluster finish (e.g. a pool create cut off by Ctrl-C)
+  local op
+  for op in $(gcloud container operations list --region "$REGION" "${G[@]}" \
+      --filter="status!=DONE AND targetLink~/clusters/$CLUSTER" --format='value(name)' 2>/dev/null); do
+    echo "waiting for GKE operation $op to finish before deleting"
+    gcloud container operations wait "$op" --region "$REGION" "${G[@]}" >/dev/null 2>&1 || true
+  done
+}
+
+delete_cluster() { # always try; NotFound counts as deleted; retry (e.g. "incompatible operation")
+  local try outp
+  for try in 1 2 3 4 5; do
+    wait_cluster_ops
+    if outp=$(gcloud container clusters delete "$CLUSTER" --region "$REGION" "${G[@]}" --quiet 2>&1); then
+      echo "deleted cluster $CLUSTER"; return 0
+    fi
+    case "$outp" in *NotFound*|*"Not found"*|*"not found"*|*code=404*) echo "cluster $CLUSTER not found, nothing to delete"; return 0;; esac
+    echo "$outp" | tail -3
+    echo "delete attempt $try failed, retrying in 60 s"
+    sleep 60
+  done
+  return 1
+}
+
 cleanup() {
+  trap '' INT   # a second Ctrl-C must not cut off the cluster delete
   stop_load
+  # Ctrl-C during create: the name was free before we started, so a cluster
+  # with it now is this run's and must go too
+  if [ "$CREATED" = 0 ] && [ "$CREATING" = 1 ] && \
+     gcloud container clusters describe "$CLUSTER" --region "$REGION" "${G[@]}" >/dev/null 2>&1; then
+    CREATED=1
+  fi
   if [ "$CREATED" = 1 ]; then
     if [ "${KEEP:-0}" = 1 ]; then
       echo "KEEP=1: cluster $CLUSTER left running. Delete it yourself:"
       echo "  gcloud container clusters delete $CLUSTER --region $REGION --project $PROJECT --account $ACCOUNT"
-    elif gcloud container clusters describe "$CLUSTER" --region "$REGION" "${G[@]}" >/dev/null 2>&1; then
+    else
       log "deleting cluster $CLUSTER"
-      gcloud container clusters delete "$CLUSTER" --region "$REGION" "${G[@]}" --quiet || \
-        echo "ABORT: !!! DELETE FAILED, delete $CLUSTER in $PROJECT by hand" | tee -a "$RESULTS"
+      if ! delete_cluster; then
+        echo "ABORT: cluster delete failed after 5 attempts" | tee -a "$RESULTS"
+        echo "!!!!! DELETE $CLUSTER BY HAND, IT IS STILL COSTING MONEY:"
+        echo "!!!!!   gcloud container clusters delete $CLUSTER --region $REGION --project $PROJECT --account $ACCOUNT"
+      fi
     fi
   fi
   log "RESULTS ($OUT)"; cat "$RESULTS"
@@ -102,7 +136,8 @@ cleanup() {
   p=$(grep -c '^PASS' "$RESULTS"); f=$(grep -c '^FAIL' "$RESULTS")
   i=$(grep -c '^INCONCLUSIVE' "$RESULTS"); a=$(grep -c '^ABORT' "$RESULTS")
   echo "passed $p / failed $f / inconclusive $i / aborted $a"
-  [ "$f" = 0 ] && [ "$a" = 0 ] || exit 1
+  if [ "$f" != 0 ] || [ "$a" != 0 ]; then exit 1; fi
+  exit 0
 }
 trap cleanup EXIT
 die() { echo "ABORT: $*" | tee -a "$RESULTS"; diag abort; exit 1; }
@@ -144,7 +179,7 @@ try_l4() { # try_l4 <zone> <spot|ondemand> <machine> <gpus>
   [ "$kind" = spot ] && flag=(--spot)
   echo "trying $kind $machine ($gpus L4) in $z (pool $pool)"
   gcloud container node-pools create "$pool" --cluster "$CLUSTER" --region "$REGION" "${G[@]}" \
-    --node-locations "$z" --machine-type "$machine" --num-nodes 0 "${flag[@]}" \
+    --node-locations "$z" --machine-type "$machine" --num-nodes 0 ${flag[@]+"${flag[@]}"} \
     --accelerator "type=nvidia-l4,count=$gpus,gpu-driver-version=latest" --quiet >/dev/null || return 1
   ig=$(gcloud container node-pools describe "$pool" --cluster "$CLUSTER" --region "$REGION" "${G[@]}" \
     --format='value(instanceGroupUrls[0])'); ig=${ig##*/}
@@ -165,31 +200,66 @@ try_l4() { # try_l4 <zone> <spot|ondemand> <machine> <gpus>
   return 1
 }
 
-drop_l4_pool() { # the project allows 2 L4s: never keep two GPU pools
-  [ -n "$L4_POOL" ] || return 0
-  log "deleting GPU pool $L4_POOL"
-  kubectl -n inference delete deploy --all --wait=true >/dev/null 2>&1
-  gcloud container node-pools delete "$L4_POOL" --cluster "$CLUSTER" --region "$REGION" "${G[@]}" --quiet >/dev/null
-  L4_POOL= L4_NODE= L4_MACHINE= L4_COUNT=0
+gpu_pools() { # names of the cluster's node pools that have accelerators
+  gcloud container node-pools list --cluster "$CLUSTER" --region "$REGION" "${G[@]}" \
+    --format='value(name,config.accelerators[0].acceleratorType)' 2>/dev/null | awk 'NF > 1 {print $1}'
+}
+
+drop_l4_pool() { # the project allows 2 L4s: never keep two GPU pools. Fails if a GPU pool remains.
+  local left
+  if [ -n "$L4_POOL" ]; then
+    log "deleting GPU pool $L4_POOL"
+    kubectl -n inference delete deploy --all --wait=true >/dev/null 2>&1
+    wait_cluster_ops
+    gcloud container node-pools delete "$L4_POOL" --cluster "$CLUSTER" --region "$REGION" "${G[@]}" --quiet >/dev/null || \
+      echo "deleting $L4_POOL failed"
+    L4_POOL= L4_NODE= L4_MACHINE= L4_COUNT=0
+  fi
+  left=$(gpu_pools)
+  [ -z "$left" ] || { echo "GPU pool(s) still present: $left"; return 1; }
+}
+
+# Machines with no stock anywhere, or whose node never got its GPUs: later
+# scenarios skip them instead of repeating a 48 min search.
+L4_SKIP=" "
+
+refresh_node() { # the pool's node now (a spot node can be preempted and replaced); waits up to 10 min
+  L4_NODE=
+  [ -n "$L4_POOL" ] || return 1
+  for _ in $(seq 1 20); do
+    L4_NODE=$(kubectl get nodes -l cloud.google.com/gke-nodepool="$L4_POOL" \
+      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    [ -n "$L4_NODE" ] && return 0
+    sleep 30
+  done
+  return 1
 }
 
 ensure_l4() { # ensure_l4 <machine> <gpus> <scenario>
   local machine=$1 gpus=$2 scenario=$3 kind z
-  [ -n "$L4_POOL" ] && [ "$L4_MACHINE" = "$machine" ] && return 0
-  drop_l4_pool
+  case "$L4_SKIP" in *" $machine "*)
+    line INCONCLUSIVE "$scenario" "skipped: no usable $machine earlier in this run"; return 1;; esac
+  if [ -n "$L4_POOL" ] && [ "$L4_MACHINE" = "$machine" ]; then
+    refresh_node && return 0
+    line INCONCLUSIVE "$scenario" "skipped: pool $L4_POOL has no node (preempted?)"; return 1
+  fi
+  drop_l4_pool || { line ABORT "$scenario" "a GPU pool is still present, not creating another (2-L4 quota)"; return 1; }
   log "getting $gpus L4 ($machine)"
   for kind in $L4_KINDS; do
     for z in $L4_ZONES; do try_l4 "$z" "$kind" "$machine" "$gpus" && break 2; done
   done
   if [ -z "$L4_NODE" ]; then
+    L4_SKIP="$L4_SKIP$machine "
     line INCONCLUSIVE "$scenario" "no $machine available in $L4_ZONES ($L4_KINDS), scenario skipped"
     return 1
   fi
   for _ in $(seq 1 20); do
-    [ "$(kubectl get node "$L4_NODE" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}')" = "$gpus" ] && return 0
+    refresh_node && [ "$(kubectl get node "$L4_NODE" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}')" = "$gpus" ] && return 0
     sleep 30
   done
-  setup_fail "$scenario" "$L4_NODE never showed $gpus allocatable GPUs"
+  setup_fail "$scenario" "$L4_NODE never showed $gpus allocatable GPUs; dropping the pool"
+  L4_SKIP="$L4_SKIP$machine "
+  drop_l4_pool
   return 1
 }
 
@@ -250,18 +320,27 @@ free_gpu() { # scale every inference deployment to 0 and wait for the pods to go
 }
 
 VLLM_ARGS="[\"--model\", \"$MODEL\", \"--port\", \"8000\", \"--max-model-len\", \"2048\", \"--num-gpu-blocks-override\", \"512\"]"
-ensure_vllm() { # the base vLLM deployment, alone on the GPU, 1 replica, ready
+VLLM_BROKEN=0
+ensure_vllm() { # ensure_vllm <scenario>: the base vLLM deployment, alone on the GPU, 1 replica, ready
+  local scenario=$1 d ok=1
+  if [ "$VLLM_BROKEN" = 1 ]; then
+    line INCONCLUSIVE "$scenario" "skipped: vllm failed to start earlier in this run"; return 1
+  fi
   if kubectl -n inference get deploy/vllm >/dev/null 2>&1; then
-    local d
     for d in $(kubectl -n inference get deploy -o name); do
       [ "$d" = deployment.apps/vllm ] || kubectl -n inference scale "$d" --replicas=0 >/dev/null
     done
     kubectl -n inference scale deploy/vllm --replicas=1 >/dev/null
-    kubectl -n inference rollout status deploy/vllm --timeout=45m
+    kubectl -n inference rollout status deploy/vllm --timeout=45m || ok=0
   else
     free_gpu
     # small KV cache (512 blocks) so the load in base fills it
-    deploy vllm "$VLLM_IMAGE" 1 8000 "" "$VLLM_ARGS"
+    deploy vllm "$VLLM_IMAGE" 1 8000 "" "$VLLM_ARGS" || ok=0
+  fi
+  if [ "$ok" = 0 ]; then
+    VLLM_BROKEN=1
+    setup_fail "$scenario" "vllm never became ready (later scenarios that need it are skipped)"
+    return 1
   fi
 }
 
@@ -329,7 +408,7 @@ EOF
     --set clusterId=piqc-cluster-test \
     --set pushUrl=http://receiver.piqc-test.svc.cluster.local:8080 \
     --set apiKeySecret.name=piqc-test-key \
-    --set schedule="0 0 1 1 *" "${img[@]}" > "$OUT/helm-install.txt" 2>&1 || return 1
+    --set schedule="0 0 1 1 *" ${img[@]+"${img[@]}"} > "$OUT/helm-install.txt" 2>&1 || return 1
   CHART=1
 }
 
@@ -365,7 +444,7 @@ runner_scan() { # runner_scan <name>: in-cluster scan into $OUT/<name>/piqc-fact
 
 s_base() {
   ensure_l4 g2-standard-4 1 base || return
-  ensure_vllm || { setup_fail base "vllm never became ready"; return; }
+  ensure_vllm base || return
 
   log "base 1. detection (no load)"
   scan base-1 --collect-runtime
@@ -393,6 +472,7 @@ s_base() {
 
   log "base 4. idle GPU, no inference pod"
   free_gpu
+  refresh_node
   scan base-4
   check idle "$OUT/base-4/piqc-facts.json" "$L4_NODE" 1
 
@@ -436,18 +516,20 @@ s_sglang() {
 s_ray() {
   ensure_l4 g2-standard-4 1 ray || return
   free_gpu
-  log "ray: ray start --head --port=6379 && vllm serve, in one sh -c"
-  deploy vllm-ray "$VLLM_IMAGE" 1 8000 '["sh", "-c"]' \
-    "[\"ray start --head --port=6379 --disable-usage-stats && exec vllm serve $MODEL --port 8000 --max-model-len 2048\"]" 1 \
+  # vLLM on 8100, not a default port: if piqc took Ray's --port=6379 (#68) it
+  # would fall back to 8000/8080, find nothing, and report no obs.vllm.* facts
+  log "ray: ray start --head --port=6379 && vllm serve --port 8100, in one sh -c"
+  deploy vllm-ray "$VLLM_IMAGE" 1 8100 '["sh", "-c"]' \
+    "[\"ray start --head --port=6379 --disable-usage-stats && exec vllm serve $MODEL --port 8100 --max-model-len 2048\"]" 1 \
     || { setup_fail ray "vllm-ray never became ready"; return; }
   scan ray --collect-runtime
-  check ray "$OUT/ray/piqc-facts.json" vllm-ray 6379
+  check ray "$OUT/ray/piqc-facts.json" vllm-ray 8100 6379
   kubectl -n inference delete deploy/vllm-ray svc/vllm-ray --wait=true >/dev/null
 }
 
 s_cronjob() {
   ensure_l4 g2-standard-4 1 cronjob || return
-  ensure_vllm || { setup_fail cronjob "vllm never became ready"; return; }
+  ensure_vllm cronjob || return
   log "cronjob: helm install, receiver, one Job from the CronJob"
   install_chart || { setup_fail cronjob "receiver or helm install failed, see $OUT/helm-install.txt"; return; }
   local job="piqc-manual-$(date +%s)" status="" conds
@@ -465,8 +547,11 @@ s_cronjob() {
 
 s_dcgm() {
   ensure_l4 g2-standard-4 1 dcgm || return
-  ensure_vllm || { setup_fail dcgm "vllm never became ready"; return; }
+  ensure_vllm dcgm || return
   log "dcgm: NVIDIA dcgm-exporter on the GPU node, piqc scanning in-cluster"
+  if [ -n "$(kubectl -n gke-managed-system get pods -o name 2>/dev/null | grep -i dcgm)" ]; then
+    line INFO dcgm "GKE managed DCGM pods exist in gke-managed-system; two DCGM instances can't both collect profiling fields, expect empty DCGM_FI_PROF_*"
+  fi
   kubectl create ns dcgm >/dev/null 2>&1
   # Only the profiling fields piqc reads. Pod mapping on GKE needs
   # device-name GPU ids, and the driver lives under /home/kubernetes/bin/nvidia.
@@ -534,14 +619,16 @@ EOF
 
 s_spot() {
   ensure_l4 g2-standard-4 1 spot || return
-  ensure_vllm || { setup_fail spot "vllm never became ready"; return; }
+  ensure_vllm spot || return
   local want
+  refresh_node || { line INCONCLUSIVE spot "pool $L4_POOL has no node (preempted?)"; return; }
   want=$(capacity_of "$L4_NODE")
   log "spot: $L4_NODE is $want, checking hardware.capacityType"
   line INFO "spot" "$L4_NODE label cloud.google.com/gke-spot says $want"
   scan spot-running
   check spot-workload "$OUT/spot-running/piqc-facts.json" "$want" vllm
   free_gpu
+  refresh_node || { line INCONCLUSIVE spot "pool $L4_POOL has no node (preempted?)"; return; }
   scan spot-idle
   check spot-node "$OUT/spot-idle/piqc-facts.json" "$L4_NODE" "$want"
 }
@@ -562,10 +649,18 @@ s_tp2() {
   echo "scenarios: $SCENARIOS  cluster: $CLUSTER  project: $PROJECT"; } | tee -a "$RESULTS"
 piqc --version >/dev/null 2>&1 || die "piqc does not run from $ROOT (poetry install?)"
 
+if gcloud container clusters describe "$CLUSTER" --region "$REGION" "${G[@]}" >/dev/null 2>&1; then
+  echo "ABORT: a cluster named $CLUSTER already exists in $PROJECT/$REGION; not touching it (set CLUSTER)" | tee -a "$RESULTS"
+  exit 1
+fi
 log "create cluster $CLUSTER (regional control plane, CPU node in $CPU_ZONE)"
-CREATED=1
-gcloud container clusters create "$CLUSTER" --region "$REGION" --node-locations "$CPU_ZONE" "${G[@]}" \
-  --num-nodes 1 --machine-type e2-standard-4 --quiet || die "cluster create"
+CREATING=1
+if gcloud container clusters create "$CLUSTER" --region "$REGION" --node-locations "$CPU_ZONE" "${G[@]}" \
+     --num-nodes 1 --machine-type e2-standard-4 --quiet; then
+  CREATED=1
+else
+  die "cluster create"
+fi
 gcloud container clusters get-credentials "$CLUSTER" --region "$REGION" "${G[@]}" || die "credentials"
 
 for s in $ALL_SCENARIOS; do

@@ -5,8 +5,8 @@ usage: python3 check.py <check> <args...>
 Each check reads a piqc-facts.json bundle (and sometimes a /metrics dump or a
 log file) and prints one or more lines starting with PASS, FAIL or
 INCONCLUSIVE. It always exits 0: run.sh collects the lines and tallies them.
-A crash in the checker itself is reported as INCONCLUSIVE, not as a piqc
-failure. Standard library only, so it runs with any python3.
+A missing or unparseable bundle (piqc crashed) is a FAIL. A crash in the
+checker itself is reported as INCONCLUSIVE, not as a piqc failure. Standard library only, so it runs with any python3.
 """
 
 import json
@@ -35,9 +35,17 @@ def workloads_in(data):
     return out
 
 
+class BundleError(Exception):
+    """The piqc-facts.json bundle is missing or not JSON: piqc itself failed."""
+
+
 def workloads(path):
-    with open(path) as f:
-        return workloads_in(json.load(f))
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise BundleError(f"{path}: {e}") from e
+    return workloads_in(data)
 
 
 def fact(w, key):
@@ -78,18 +86,19 @@ def as_int(v):
 # ------------------------------------------------------------------- base
 
 
-def check_detect(bundle, name="vllm"):
+def check_detect(bundle, name="vllm", port="8000"):
     ws = [w for w in by_name(workloads(bundle), name) if fact(w, "runtime.engineType") == "vllm"]
     if not ws:
         return res("FAIL", "detect vllm", f"no {name} workload with runtime.engineType=vllm")
     w = ws[0]
     blob = json.dumps(w["facts"])
     ok_model = "Qwen2.5-0.5B" in blob
-    ok_port = "8000" in blob
+    http_port = fact(w, "endpoint.httpPort")
+    ok_port = str(http_port) == str(port)
     gpu = fact(w, "hardware.gpuType")
     ok_gpu = gpu is not None and "L4" in str(gpu).upper()
     detail = (f"{w['workloadId']} model={'ok' if ok_model else 'MISSING'} "
-              f"port={'ok' if ok_port else 'MISSING'} gpuType={gpu}")
+              f"endpoint.httpPort={http_port} (want {port}) gpuType={gpu}")
     res("PASS" if ok_model and ok_port and ok_gpu else "FAIL", "detect vllm", detail)
 
 
@@ -163,8 +172,11 @@ def check_sglang(bundle, name="sglang"):
     engineType is INCONCLUSIVE, not FAIL."""
     ws = by_name(workloads(bundle), name)
     engines = [fact(w, "runtime.engineType") for w in ws]
-    res("FAIL" if "vllm" in engines else "PASS", "sglang not detected as vllm",
-        f"{name} workloads={ids(ws)} engineType={engines or 'none'}")
+    if not ws:
+        res("INCONCLUSIVE", "sglang not detected as vllm", f"no {name} workload in the bundle at all")
+    else:
+        res("FAIL" if "vllm" in engines else "PASS", "sglang not detected as vllm",
+            f"{name} workloads={ids(ws)} engineType={engines}")
     if "sglang" in engines:
         res("PASS", "sglang detected as sglang", f"runtime.engineType=sglang on {ids(ws)}")
     else:
@@ -183,23 +195,22 @@ def check_sglang_named_vllm(bundle, name="vllm-sglang-name"):
 # -------------------------------------------------------------------- ray
 
 
-def check_ray(bundle, name="vllm-ray", ray_port="6379"):
-    """vLLM started after `ray start --head --port=6379` in one sh -c.
-    piqc must detect it and reach vLLM on 8000, not Ray's port (#68)."""
+def check_ray(bundle, name="vllm-ray", port="8100", ray_port="6379"):
+    """vLLM on a non-default port, started after `ray start --head
+    --port=6379` in one sh -c. piqc must read vLLM's --port, not Ray's (#68):
+    with the wrong port it falls back to 8000/8080, finds nothing there, and
+    reports no obs.vllm.* facts."""
     ws = [w for w in by_name(workloads(bundle), name) if fact(w, "runtime.engineType") == "vllm"]
     if not ws:
         return res("FAIL", "ray: vllm detected", f"no {name} workload with engineType=vllm; got {ids(workloads(bundle))}")
     w = ws[0]
     res("PASS", "ray: vllm detected", w["workloadId"])
-    port = fact(w, "endpoint.httpPort")
-    if port is None:
-        res("INCONCLUSIVE", "ray: http port", "no endpoint.httpPort fact")
-    else:
-        res("PASS" if str(port) == "8000" else "FAIL", "ray: http port",
-            f"endpoint.httpPort={port} (want 8000, {ray_port} is Ray's GCS port)")
+    http_port = fact(w, "endpoint.httpPort")
+    res("PASS" if str(http_port) == str(port) else "FAIL", "ray: http port",
+        f"endpoint.httpPort={http_port} (want {port}, {ray_port} is Ray's GCS port)")
     runtime = sorted(k for k in w["facts"] if k.startswith("obs.vllm."))
     res("PASS" if runtime else "FAIL", "ray: runtime metrics from vllm port",
-        f"obs.vllm.* facts={runtime or 'none'} (none means piqc could not reach vLLM's /metrics)")
+        f"obs.vllm.* facts={runtime or 'none'} (none means piqc did not reach vLLM on its --port)")
 
 
 # ---------------------------------------------------------------- cronjob
@@ -317,5 +328,7 @@ if __name__ == "__main__":
     cmd, *args = sys.argv[1:]
     try:
         CHECKS[cmd](*args)
-    except Exception as e:  # a crash in the checker is not a piqc failure
+    except BundleError as e:  # piqc crashed or wrote nothing: that is a failure
+        res("FAIL", cmd, f"bundle missing or unparseable: {e}")
+    except Exception as e:  # a crash in the checker itself is not a piqc failure
         res("INCONCLUSIVE", cmd, f"checker error: {e!r}")
