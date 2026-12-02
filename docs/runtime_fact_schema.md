@@ -51,7 +51,7 @@ Use this doc when picking up #8 (SGLang) or #9 (generic observability facts) —
 | End-to-end latency p95/p99 | `obs.requestLatency.p95Ms/p99Ms` | `sglang_e2e_request_latency_seconds` | `obs.tgi.e2eLatencyP50/95/99Ms` | Generic — blocked on #9 |
 | Throughput (tokens/sec) | `obs.tps.avg` | `sglang_gen_throughput` | `obs.tgi.tokensPerSec` | Generic — blocked on #9 |
 | Effective batch size | `obs.effectiveBatch.p95` | `sglang_num_running_reqs` (proxy) | `obs.tgi.batchCurrentSize` | Generic — blocked on #9 |
-| Requests per second | `obs.rps.avg` | derivable from request counters | `obs.tgi.requestsTotal` (counter) | Generic — blocked on #9 |
+| Requests per second | `obs.rps.avg`: measured rate of `vllm:request_success_total` over the ~5 s scrape window (requests/s). Left out when no rate can be measured, or when no request finished in the window while some were in flight (long requests); LOW confidence when fewer than 5 finished. First pod only, so about one replica's rate. Not concurrency (see `obs.vllm.requestsRunning/Waiting`) | derivable from request counters | `obs.tgi.requestsTotal` (counter) | Generic — blocked on #9 |
 | Time to first token (TTFT) | not in current schema | `sglang_time_to_first_token_seconds` (direct) | derivable, not direct | **Not a fact at all yet** — 7th generic candidate, folded into #9 |
 
 ## Observability — Cache & Queue (genuinely runtime-specific)

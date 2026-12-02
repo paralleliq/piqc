@@ -40,6 +40,11 @@ from piqc.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# obs.rps.avg is MEDIUM confidence only when at least this many requests
+# finished in the scrape window; fewer gives a coarse rate (LOW).
+MIN_COMPLETIONS_FOR_RPS = 5
+
+
 # An image tag that names a version: v0.34.0, 0.34.0, 0.34.0-cu128,
 # 0.6.3.post1. Tags like latest, nightly, main or a sha don't match.
 _VERSION_TAG = re.compile(r"^v?\d+\.\d+(\.\d+)*([.+-]?[A-Za-z0-9][A-Za-z0-9.+_-]*)?$")
@@ -1116,21 +1121,28 @@ class PIQCGenerator:
                     observed_at=vllm.collection_timestamp or self._timestamp,
                 )
 
-            # obs.rps.avg (Requests Per Second - using active requests as instantaneous proxy)
-            # Note: True RPS requires rate calculation from counter, using running+waiting as proxy
-            if vllm.requests_running is not None or vllm.requests_waiting is not None:
-                active_requests = (vllm.requests_running or 0) + (vllm.requests_waiting or 0)
-                if active_requests > 0:
-                    facts["obs.rps.avg"] = FactValue(
-                        value=active_requests,
-                        source=Source(
-                            type=SourceType.HTTP_METRICS,
-                            method="GET /metrics",
-                        ),
-                        data_confidence=Confidence.LOW,  # Proxy for RPS
-                        observed_at=vllm.collection_timestamp or self._timestamp,
-                        units="requests",
-                    )
+            # obs.rps.avg: finished requests per second between the two
+            # /metrics scrapes (rate of vllm:request_success_total). Left out
+            # when no rate could be measured; concurrency is already in
+            # obs.vllm.requestsRunning / obs.vllm.requestsWaiting.
+            # The short window only sees whole completions, so: none finished
+            # while requests are in flight means unknown (long requests), not
+            # 0; a few finished gives a rough rate (LOW).
+            finished = vllm.requests_finished_in_window
+            in_flight = (vllm.requests_running or 0) + (vllm.requests_waiting or 0)
+            if vllm.requests_per_sec is not None and not (finished == 0 and in_flight > 0):
+                idle = finished == 0 and in_flight == 0
+                enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_RPS
+                facts["obs.rps.avg"] = FactValue(
+                    value=vllm.requests_per_sec,
+                    source=Source(
+                        type=SourceType.HTTP_METRICS,
+                        method="GET /metrics",
+                    ),
+                    data_confidence=Confidence.MEDIUM if idle or enough else Confidence.LOW,
+                    observed_at=vllm.collection_timestamp or self._timestamp,
+                    units="requests/s",
+                )
 
     def _extract_model_facts(
         self,
