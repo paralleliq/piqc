@@ -537,7 +537,7 @@ class TableGenerator:
         for node in (unallocated_nodes or []):
             if node.node_name in fragmented_node_names:
                 continue
-            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override or gpu_cost_override)
+            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override if node_cost_override is not None else gpu_cost_override)
             dark_day += rate * node.unallocated_gpus * 24.0
             dark_gpu_count += node.unallocated_gpus
 
@@ -554,7 +554,7 @@ class TableGenerator:
         frag_day = 0.0
         frag_gpu_count = 0
         for node in (fragmented_nodes or []):
-            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override or gpu_cost_override)
+            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override if node_cost_override is not None else gpu_cost_override)
             frag_day += rate * node.stranded_gpus * 24.0
             frag_gpu_count += node.stranded_gpus
 
