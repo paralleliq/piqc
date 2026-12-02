@@ -101,6 +101,31 @@ class TestSglangNotVllm:
         framework, _ = FrameworkDetector().detect(pod)
         assert framework != "vllm"
 
+    def test_vllm_serve_with_sglang_in_model_name_is_vllm(self):
+        pod = _pod(
+            "myregistry/llm-server:1.0",
+            command=["vllm", "serve"],
+            args=["--served-model-name", "llama-sglang-baseline", "--trust-remote-code"],
+        )
+        framework, _ = FrameworkDetector().detect(pod)
+        assert framework == "vllm"
+
+    def test_sglang_in_registry_path_is_not_sglang(self):
+        pod = _pod(
+            "acme.io/sglang-migration/llm-server:1.0",
+            args=["--model", "X", "--trust-remote-code", "--quantization", "fp8"],
+        )
+        framework, _ = FrameworkDetector().detect(pod)
+        assert framework == "vllm"
+
+    def test_sglang_image_repo_is_not_vllm(self):
+        pod = _pod(
+            "docker.io/lmsysorg/sglang:v0.4.6",
+            args=["--trust-remote-code", "--quantization", "fp8"],
+        )
+        framework, _ = FrameworkDetector().detect(pod)
+        assert framework != "vllm"
+
     def test_vllm_image_still_detected(self):
         pod = _pod(
             "vllm/vllm-openai:latest",

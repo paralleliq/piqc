@@ -75,13 +75,18 @@ VLLM_CLI_INDICATORS = {
 VLLM_ENTRYPOINT_PATTERNS = [
     re.compile(r"vllm\.entrypoints\.", re.IGNORECASE),
     re.compile(r"python\s+-m\s+vllm", re.IGNORECASE),
+    re.compile(r"(?:^|[\s/])vllm\s+serve\b", re.IGNORECASE),
 ]
 
 # SGLang shares many CLI flags with vLLM (--trust-remote-code,
 # --quantization, ...), so these mark a pod as not vLLM unless it also has
 # a vLLM image or entrypoint. --model-path is SGLang's flag (vLLM uses --model).
-SGLANG_PATTERNS = [
-    re.compile(r"sglang", re.IGNORECASE),
+# The image pattern is matched against the repo name only (last path segment,
+# tag stripped), so a registry path or model name containing "sglang" doesn't count.
+SGLANG_IMAGE_REPO_PATTERN = re.compile(r"sglang", re.IGNORECASE)
+SGLANG_ENTRYPOINT_PATTERNS = [
+    re.compile(r"sglang\.launch_server", re.IGNORECASE),
+    re.compile(r"-m\s+sglang\b", re.IGNORECASE),
 ]
 SGLANG_CLI_INDICATORS = {"--model-path"}
 
@@ -336,7 +341,10 @@ class FrameworkDetector:
                 return False
             if any(p.search(command) for p in VLLM_ENTRYPOINT_PATTERNS):
                 return False
-            if any(p.search(image) or p.search(command) for p in SGLANG_PATTERNS):
+            repo = image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]
+            if SGLANG_IMAGE_REPO_PATTERN.search(repo):
+                sglang = True
+            if any(p.search(command) for p in SGLANG_ENTRYPOINT_PATTERNS):
                 sglang = True
         return sglang
 
