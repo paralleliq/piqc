@@ -21,6 +21,7 @@ from piqc.core.orchestrator import (
 )
 from piqc.generators.piqc_generator import PIQCGenerator
 from piqc.models.modelspec import (
+    AutoscalingInfo,
     CollectionMetadata,
     DataCompleteness,
     DCGMRuntimeState,
@@ -635,6 +636,37 @@ class TestExtendedFacts:
 
             facts = data["objects"][0]["facts"]
             assert facts["endpoint.httpPort"]["value"] == 8000
+
+    def test_autoscaling_omitted_without_hpa_info(self) -> None:
+        """HPAs aren't read, so autoscaling.enabled must not be guessed as False (#56)."""
+        generator = PIQCGenerator()
+        modelspec = create_test_modelspec()
+        assert modelspec.autoscaling is None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = generator.generate([modelspec], tmpdir)
+
+            with open(output_file) as f:
+                data = json.load(f)
+
+            facts = data["objects"][0]["facts"]
+            assert "autoscaling.enabled" not in facts
+
+    def test_autoscaling_emitted_when_known(self) -> None:
+        """autoscaling.enabled is still emitted from real HPA info."""
+        generator = PIQCGenerator()
+        modelspec = create_test_modelspec()
+        modelspec.autoscaling = AutoscalingInfo(enabled=True, metric_type="cpu")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = generator.generate([modelspec], tmpdir)
+
+            with open(output_file) as f:
+                data = json.load(f)
+
+            facts = data["objects"][0]["facts"]
+            assert facts["autoscaling.enabled"]["value"] is True
+            assert facts["autoscaling.metricType"]["value"] == "cpu"
 
 
 class TestRuntimeMetrics:
