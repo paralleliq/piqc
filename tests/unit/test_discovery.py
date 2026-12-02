@@ -455,6 +455,21 @@ class TestOwnerResolution:
         assert deployment.name == "standalone-vllm"
 
 
+class TestContainerHasCommand:
+    """Args-only containers run the image entrypoint (`vllm serve`, issue #47)."""
+
+    def test_args_only_container(self) -> None:
+        pod = create_mock_pod(image="vllm/vllm-openai:v0.6.0", args=["meta-llama/Llama-3.1-8B"])
+
+        assert DeploymentDiscovery().analyze_pod(pod).container_has_command is False
+
+    def test_container_with_command(self) -> None:
+        pod = create_mock_pod(image="vllm/vllm-openai:v0.6.0", args=["--model", "m"])
+        pod.spec.containers[0].command = ["vllm", "serve"]
+
+        assert DeploymentDiscovery().analyze_pod(pod).container_has_command is True
+
+
 class TestMainContainer:
     """Sidecars injected before the vLLM container (issue #48)."""
 

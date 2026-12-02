@@ -7,6 +7,7 @@ CLI arguments, and volume mounts.
 
 import json
 import re
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
@@ -122,6 +123,13 @@ CLI_ARG_MAPPING = {
 }
 
 BOOLEAN_FIELDS = ("trust_remote_code", "enforce_eager", "enable_chunked_prefill")
+
+# Shell flags that take a script string: sh -c, bash -lc, sh -ec, ...
+_SHELL_C_FLAG = re.compile(r"^-[a-z]*c$")
+# Launchers, init wrappers and scripts that can come first; never a model name
+_LAUNCHER = re.compile(r"^(python[\d.]*|sh|bash|vllm|tini|dumb-init|env)$|\.(sh|py)$")
+# $(VAR) (Kubernetes), ${VAR} and $VAR references
+_VAR_REF = re.compile(r"\$\(([A-Za-z_]\w*)\)|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
 BOOLEAN_LITERALS = ("true", "false", "1", "0", "yes", "no")
 
 
@@ -218,6 +226,7 @@ class VLLMCollector:
         self,
         env_vars: dict[str, str],
         container_args: list[str],
+        has_command: bool = True,
     ) -> VLLMConfig:
         """
         Collect vLLM configuration from available sources.
@@ -225,6 +234,9 @@ class VLLMCollector:
         Args:
             env_vars: Environment variables from the container.
             container_args: Command line arguments from the container.
+            has_command: Whether the container sets `command`. Without one
+                the image entrypoint runs, so a leading non-flag arg can be
+                the `vllm serve` model.
             
         Returns:
             VLLMConfig with extracted configuration.
@@ -240,7 +252,7 @@ class VLLMCollector:
                 sources[field_name] = "env"
         
         # Parse CLI arguments (higher priority, can override env vars)
-        cli_values = self._parse_cli_args(container_args)
+        cli_values = self._parse_cli_args(container_args, env_vars, has_command)
         for field_name, value in cli_values.items():
             if value is not None:
                 self._set_field(config, field_name, value)
@@ -289,9 +301,15 @@ class VLLMCollector:
         
         return values
     
-    def _parse_cli_args(self, args: list[str]) -> dict[str, Any]:
+    def _parse_cli_args(
+        self,
+        args: list[str],
+        env_vars: Optional[dict[str, str]] = None,
+        has_command: bool = True,
+    ) -> dict[str, Any]:
         """Parse CLI arguments into config values."""
         values: dict[str, Any] = {}
+        args = self._split_shell_scripts(args)
         
         i = 0
         while i < len(args):
@@ -333,8 +351,54 @@ class VLLMCollector:
                     i += 1
             
             i += 1
+
+        # `vllm serve <model>` takes the model as a positional argument, and
+        # vLLM lets it win over --model
+        model = self._positional_model(args, env_vars or {}, has_command)
+        if model:
+            values["model_name"] = model
         
         return values
+
+    @staticmethod
+    def _split_shell_scripts(args: list[str]) -> list[str]:
+        """Split the script string of `sh -c "<script>"` into tokens."""
+        out: list[str] = []
+        for i, arg in enumerate(args):
+            if i > 0 and _SHELL_C_FLAG.match(args[i - 1]):
+                try:
+                    out.extend(shlex.split(arg))
+                except ValueError:
+                    out.extend(arg.split())
+            else:
+                out.append(arg)
+        return out
+
+    @staticmethod
+    def _positional_model(
+        args: list[str],
+        env_vars: dict[str, str],
+        has_command: bool,
+    ) -> Optional[str]:
+        """Model passed positionally: the token right after `serve`, or the
+        first arg when there's no command (image entrypoint is `vllm serve`).
+        $(VAR)/${VAR}/$VAR are resolved from env_vars; unresolved ones are
+        skipped so they can't override the env model name."""
+        model: Optional[str] = None
+        if "serve" in args:
+            i = args.index("serve")
+            nxt = args[i + 1] if i + 1 < len(args) else ""
+            model = nxt if nxt and not nxt.startswith("-") else None
+        elif not has_command and args and not args[0].startswith("-"):
+            if not _LAUNCHER.search(args[0].rsplit("/", 1)[-1]):
+                model = args[0]
+        if model is None:
+            return None
+        model = _VAR_REF.sub(
+            lambda m: env_vars.get(m.group(1) or m.group(2) or m.group(3), m.group(0)),
+            model,
+        )
+        return None if "$" in model else model
     
     def _parse_value(self, field_name: str, raw_value: str) -> Any:
         """Parse a raw string value into the appropriate type."""
