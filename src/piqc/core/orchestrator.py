@@ -658,6 +658,7 @@ class ScanOrchestrator:
                         self.k8s_client,
                         deployment.namespace,
                         pod_name,
+                        container_args=deployment.container_args,
                         container=deployment.container_name,
                     )
                     if service_info:
