@@ -614,6 +614,7 @@ class ScanOrchestrator:
                         self.k8s_client,
                         deployment.namespace,
                         pod_name,
+                        container_args=deployment.container_args,
                     )
                     if service_info:
                         access_method, port = service_info

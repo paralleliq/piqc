@@ -16,7 +16,9 @@ from piqc.collectors.vllm_api_client import (
     VLLMLatencyMetrics,
     VLLMThroughputMetrics,
     VLLMCacheMetrics,
+    KubectlExecVLLMClient,
     discover_vllm_service,
+    port_from_args,
 )
 
 
@@ -569,3 +571,59 @@ def requests_exc(msg: str) -> Exception:
     import requests
 
     return requests.exceptions.ConnectionError(msg)
+
+
+class TestKubectlExecHealth:
+    """kubectl exec health checks must see the HTTP status (issue #46)."""
+
+    @staticmethod
+    def _exec_client(responses: dict[str, tuple[str, str]]) -> Mock:
+        """exec_in_pod mock answering by port and tool, e.g. {"8000:python3": ("200\\n", "")}."""
+        def exec_in_pod(pod_name, namespace, command, **kwargs):
+            tool = command[0]
+            port = next(
+                (p for p in ("8000", "8080", "9000") if f"localhost:{p}" in " ".join(command)),
+                None,
+            )
+            return responses.get(f"{port}:{tool}", ("", "Traceback ... ConnectionRefusedError"))
+
+        client = Mock()
+        client.list_pods.return_value = []
+        client.exec_in_pod.side_effect = exec_in_pod
+        return client
+
+    def test_failed_exec_is_not_healthy(self) -> None:
+        # Nothing listening: python3 prints nothing, curl reports 000
+        client = self._exec_client({"8000:curl": ("000", ""), "8080:curl": ("000", "")})
+        assert discover_vllm_service(client, "default", "vllm-pod") is None
+
+    def test_503_is_not_healthy(self) -> None:
+        client = self._exec_client({"8000:curl": ("503", "")})
+        api = KubectlExecVLLMClient(client, "default", "vllm-pod", port=8000)
+        assert api.get_health() is False
+        metrics = api.get_runtime_metrics()
+        assert metrics.api_available is False
+        assert metrics.health_status == "unavailable"
+
+    def test_200_is_healthy(self) -> None:
+        client = self._exec_client({"8000:python3": ("200\n", "")})
+        assert KubectlExecVLLMClient(client, "default", "vllm-pod", port=8000).get_health()
+        assert discover_vllm_service(client, "default", "vllm-pod") == ("kubectl-exec", 8000)
+
+    def test_curl_fallback_200(self) -> None:
+        client = self._exec_client({"8080:curl": ("200", "")})
+        assert discover_vllm_service(client, "default", "vllm-pod") == ("kubectl-exec", 8080)
+
+    def test_port_from_container_args(self) -> None:
+        client = self._exec_client({"9000:python3": ("200\n", "")})
+        args = ["vllm", "serve", "m", "--port", "9000"]
+        assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
+            "kubectl-exec", 9000,
+        )
+
+    def test_port_from_args_forms(self) -> None:
+        assert port_from_args(["--port", "9000"]) == 9000
+        assert port_from_args(["--port=9001"]) == 9001
+        assert port_from_args(["sh", "-c", "vllm serve m --port 9002"]) == 9002
+        assert port_from_args(["vllm", "serve", "m"]) is None
+        assert port_from_args(["--port", "$(PORT)"]) is None

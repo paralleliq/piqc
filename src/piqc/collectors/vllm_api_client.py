@@ -284,6 +284,60 @@ def _scrape_twice(
     return first, second, time.monotonic() - t0, second_raw
 
 
+def port_from_args(args: list[str]) -> Optional[int]:
+    """Return the --port value from vLLM container args, or None."""
+    # Split on whitespace too, so `sh -c "vllm serve ... --port 9000"` works
+    tokens = [tok for arg in args for tok in arg.split()]
+    for i, tok in enumerate(tokens):
+        if tok.startswith("--port="):
+            value = tok.split("=", 1)[1]
+        elif tok == "--port" and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        else:
+            continue
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _exec_health_ok(
+    k8s_client: Any,
+    namespace: str,
+    pod_name: str,
+    port: int,
+    timeout: int,
+) -> bool:
+    """GET /health inside the pod via kubectl exec, True only on HTTP 200.
+
+    exec_in_pod doesn't return the exit code, so a refused connection or a
+    503 just looks like empty stdout. Print the status code and check it.
+    """
+    url = f"http://localhost:{port}/health"
+    python_cmd = (
+        "import urllib.request; "
+        f'print(urllib.request.urlopen("{url}", timeout={timeout}).status)'
+    )
+    commands = [
+        ["python3", "-c", python_cmd],
+        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", str(timeout), url],
+    ]
+    for command in commands:
+        try:
+            stdout, _ = k8s_client.exec_in_pod(
+                pod_name=pod_name,
+                namespace=namespace,
+                command=command,
+            )
+        except Exception as e:
+            logger.debug(f"kubectl exec {command[0]} health check failed on port {port}: {e}")
+            continue
+        if (stdout or "").strip() == "200":
+            return True
+    return False
+
+
 class KubectlExecVLLMClient:
     """
     vLLM API client that uses kubectl exec for remote access.
@@ -363,12 +417,9 @@ class KubectlExecVLLMClient:
     
     def get_health(self) -> bool:
         """Check vLLM server health via kubectl exec."""
-        result = self._exec_curl("/health")
-        # Empty response is valid for /health (HTTP 200 with no body)
-        # Just check that curl didn't fail (result is not None) and no error in output
-        if result is None:
-            return False
-        return "error" not in result.lower() and "failed" not in result.lower()
+        return _exec_health_ok(
+            self.k8s_client, self.namespace, self.pod_name, self.port, self.timeout
+        )
     
     def get_models(self) -> list[dict[str, Any]]:
         """Get list of loaded models via kubectl exec."""
@@ -760,6 +811,7 @@ def discover_vllm_service(
     k8s_client: Any,
     namespace: str,
     pod_name: str,
+    container_args: Optional[list[str]] = None,
 ) -> Optional[tuple[str, Optional[int]]]:
     """
     Discover vLLM service endpoint for a pod.
@@ -772,6 +824,8 @@ def discover_vllm_service(
         k8s_client: Kubernetes client instance.
         namespace: Pod namespace.
         pod_name: Pod name to find service for.
+        container_args: vLLM container command/args. If they set --port,
+            only that port is tried.
 
     Returns:
         Tuple of (access_method, port) where:
@@ -779,8 +833,9 @@ def discover_vllm_service(
         - port: Port number if using kubectl-exec, None for direct HTTP
         Returns None if no accessible endpoint found.
     """
-    # Common vLLM ports to try
-    common_ports = [8000, 8080]
+    # The --port from the container args, else common vLLM ports
+    arg_port = port_from_args(container_args or [])
+    common_ports = [arg_port] if arg_port else [8000, 8080]
 
     # Try pod IP directly with common ports (works for in-cluster)
     try:
@@ -808,37 +863,9 @@ def discover_vllm_service(
     # Fallback: Use kubectl exec for remote access
     try:
         for port in common_ports:
-            url = f"http://localhost:{port}/health"
-            # Try python3 urllib first (always available in vLLM containers)
-            python_cmd = (
-                "import urllib.request; "
-                f'r = urllib.request.urlopen("{url}", timeout=3); '
-                "print(r.status)"
-            )
-            try:
-                stdout, stderr = k8s_client.exec_in_pod(
-                    pod_name=pod_name,
-                    namespace=namespace,
-                    command=["python3", "-c", python_cmd],
-                )
-                if stdout is not None and "executable file not found" not in (stderr or ""):
-                    logger.debug(f"Found vLLM API via kubectl exec (python3) on port {port}")
-                    return ("kubectl-exec", port)
-            except Exception:
-                pass
-
-            # Fall back to curl
-            try:
-                stdout, stderr = k8s_client.exec_in_pod(
-                    pod_name=pod_name,
-                    namespace=namespace,
-                    command=["curl", "-s", "-m", "3", url],
-                )
-                if stdout is not None and "error" not in stdout.lower() and "error" not in (stderr or "").lower():
-                    logger.debug(f"Found vLLM API via kubectl exec (curl) on port {port}")
-                    return ("kubectl-exec", port)
-            except Exception:
-                pass
+            if _exec_health_ok(k8s_client, namespace, pod_name, port, timeout=3):
+                logger.debug(f"Found vLLM API via kubectl exec on port {port}")
+                return ("kubectl-exec", port)
 
     except Exception as e:
         logger.debug(f"kubectl exec service discovery failed: {e}")
