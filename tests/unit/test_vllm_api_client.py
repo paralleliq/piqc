@@ -22,6 +22,17 @@ from piqc.collectors.vllm_api_client import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_real_version_call(request: pytest.FixtureRequest):
+    """Keep get_runtime_metrics tests off the network: /version is only
+    exercised for real in TestEngineVersion."""
+    if request.cls is not None and request.cls.__name__ == "TestEngineVersion":
+        yield
+        return
+    with patch.object(VLLMAPIClient, "get_version", return_value=None):
+        yield
+
+
 class TestVLLMRuntimeMetricsDataclass:
     """Tests for VLLMRuntimeMetrics dataclass."""
 
@@ -688,3 +699,126 @@ class TestExecContainerName:
 
         assert client.get_health() is True
         assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"
+
+
+class TestEngineVersion:
+    """The vLLM version comes from GET /version (issue #79)."""
+
+    @patch("requests.get")
+    def test_get_version(self, mock_get: Mock) -> None:
+        mock_get.return_value = Mock(status_code=200, text='{"version": "0.34.0"}')
+        client = VLLMAPIClient("http://localhost:8000")
+        assert client.get_version() == "0.34.0"
+        assert mock_get.call_args.args[0] == "http://localhost:8000/version"
+        # Short timeout: /version must not slow the scan down
+        assert mock_get.call_args.kwargs["timeout"] <= 3
+
+    @patch("requests.get")
+    def test_get_version_failures_return_none(self, mock_get: Mock) -> None:
+        client = VLLMAPIClient("http://localhost:8000")
+        mock_get.return_value = Mock(status_code=404, text="Not Found")
+        assert client.get_version() is None
+        mock_get.return_value = Mock(status_code=200, text="not json")
+        assert client.get_version() is None
+        mock_get.return_value = Mock(status_code=200, text='{"version": ""}')
+        assert client.get_version() is None
+        mock_get.side_effect = requests_exc("timed out")
+        assert client.get_version() is None
+
+    @patch.object(VLLMAPIClient, "get_version")
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_runtime_metrics_carry_version(
+        self, mock_metrics: Mock, mock_models: Mock, mock_health: Mock, mock_version: Mock
+    ) -> None:
+        mock_health.return_value = True
+        mock_models.return_value = []
+        mock_metrics.return_value = "vllm:num_requests_running 1\n"
+        mock_version.return_value = "0.34.0"
+        metrics = VLLMAPIClient("http://localhost:8000", scrape_interval=0).get_runtime_metrics()
+        assert metrics.engine_version == "0.34.0"
+        assert metrics.requests.running == 1
+
+    @patch.object(VLLMAPIClient, "get_version")
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_version_failure_is_not_fatal(
+        self, mock_metrics: Mock, mock_models: Mock, mock_health: Mock, mock_version: Mock
+    ) -> None:
+        mock_health.return_value = True
+        mock_models.return_value = []
+        mock_metrics.return_value = "vllm:num_requests_running 1\n"
+        mock_version.return_value = None
+        metrics = VLLMAPIClient("http://localhost:8000", scrape_interval=0).get_runtime_metrics()
+        assert metrics.api_available is True
+        assert metrics.engine_version is None
+        assert metrics.requests.running == 1
+
+    def test_kubectl_exec_get_version(self) -> None:
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ('{"version": "0.34.0"}\n', "")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", port=8000)
+        assert client.get_version() == "0.34.0"
+        command = k8s.exec_in_pod.call_args.kwargs["command"]
+        assert "http://localhost:8000/version" in command[-1]
+        assert "timeout=3" in command[-1]
+
+    def test_kubectl_exec_version_unreadable(self) -> None:
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ("", "Traceback ... HTTPError 404")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", port=8000)
+        assert client.get_version() is None
+
+    def test_kubectl_exec_runtime_metrics_carry_version(self) -> None:
+        k8s = Mock()
+
+        def exec_in_pod(pod_name, namespace, command, **kwargs):
+            script = command[-1]
+            if "/health" in script:
+                return ("200\n", "")
+            if "/version" in script:
+                return ('{"version": "0.34.0"}', "")
+            if "/metrics" in script:
+                return ("vllm:num_requests_running 2\n", "")
+            return ("", "")
+
+        k8s.exec_in_pod.side_effect = exec_in_pod
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", port=8000, scrape_interval=0)
+        metrics = client.get_runtime_metrics()
+        assert metrics.engine_version == "0.34.0"
+        assert metrics.requests.running == 2
+
+    def test_scan_reports_version_endpoint_not_latest_tag(self, tmp_path) -> None:
+        """End to end: a :latest image gets the version vLLM serves at /version."""
+        import json
+
+        from piqc.core.orchestrator import ScanOrchestrator, ScanResult
+        from piqc.generators.piqc_generator import PIQCGenerator
+        from piqc.models.modelspec import InferenceDeployment
+
+        k8s = MagicMock()
+        k8s.list_pods.return_value = []
+        k8s.cluster_name = "test"
+        k8s.context = "test"
+        orch = ScanOrchestrator(k8s_client=k8s, enable_exec=False, enable_runtime_collection=True)
+        orch.dcgm_collector = MagicMock()
+        orch.dcgm_collector.collect.return_value = MagicMock(available=False)
+        deployment = InferenceDeployment(
+            name="vllm", namespace="inference", framework="vllm", confidence=0.9,
+            deployment_type="Deployment", replicas=1, pod_names=["vllm-abc"],
+            container_image="vllm/vllm-openai:latest",
+        )
+        api = MagicMock()
+        api.get_runtime_metrics.return_value = VLLMRuntimeMetrics(
+            api_available=True, health_status="healthy", engine_version="0.34.0"
+        )
+        with patch("piqc.core.orchestrator.discover_vllm_service", return_value=("http://10.0.0.1:8000", None)), \
+                patch("piqc.core.orchestrator.VLLMAPIClient", return_value=api):
+            spec = orch._generate_modelspec(deployment, ScanResult())
+
+        with open(PIQCGenerator().generate([spec], str(tmp_path))) as f:
+            fact = json.load(f)["objects"][0]["facts"]["runtime.engineVersion"]
+        assert fact["value"] == "0.34.0"
+        assert fact["source"]["method"] == "GET /version"

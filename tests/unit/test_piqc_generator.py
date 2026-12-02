@@ -1348,3 +1348,38 @@ class TestPlacementFacts:
 
         issue_codes = [i["issueCode"] for i in result["issues"]]
         assert "tensor_parallel_cross_node_v1" in issue_codes
+
+
+class TestEngineVersion:
+    """runtime.engineVersion comes from vLLM /version, not a tag like latest (issue #79)."""
+
+    @staticmethod
+    def _facts(image_tag, engine_version=None):
+        modelspec = create_test_modelspec()
+        modelspec.kubernetes.image_tag = image_tag
+        modelspec.engine.version = engine_version
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(PIQCGenerator().generate([modelspec], tmpdir)) as f:
+                return json.load(f)["objects"][0]["facts"]
+
+    def test_version_endpoint_wins_over_latest_tag(self) -> None:
+        fact = self._facts("latest", "0.34.0")["runtime.engineVersion"]
+        assert fact["value"] == "0.34.0"
+        assert fact["source"]["type"] == "http_metrics"
+        assert fact["source"]["method"] == "GET /version"
+
+    def test_version_endpoint_wins_over_version_tag(self) -> None:
+        fact = self._facts("v0.30.0", "0.34.0")["runtime.engineVersion"]
+        assert fact["value"] == "0.34.0"
+
+    @pytest.mark.parametrize("tag", ["v0.34.0", "0.34.0", "0.34.0-cu128", "v0.6.3.post1"])
+    def test_version_like_tag_is_the_fallback(self, tag: str) -> None:
+        fact = self._facts(tag)["runtime.engineVersion"]
+        assert fact["value"] == tag
+        assert fact["source"]["method"] == "container_image_tag"
+
+    @pytest.mark.parametrize(
+        "tag", ["latest", "nightly", "main", "sha256", "4f2a9c1e7b3d", "5000/vllm", None]
+    )
+    def test_non_version_tag_is_left_out(self, tag) -> None:
+        assert "runtime.engineVersion" not in self._facts(tag)
