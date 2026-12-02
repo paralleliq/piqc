@@ -65,12 +65,17 @@ class ConfigCollector:
         "gpu.intel.com/i915",
     }
     
-    def collect_container_config(self, pod: V1Pod) -> Optional[ContainerConfig]:
+    def collect_container_config(
+        self,
+        pod: V1Pod,
+        container_name: Optional[str] = None,
+    ) -> Optional[ContainerConfig]:
         """
         Extract configuration from the main container of a pod.
         
         Args:
             pod: Kubernetes pod object.
+            container_name: Container to read. Defaults to the first one.
             
         Returns:
             ContainerConfig with extracted data, or None if no containers.
@@ -78,7 +83,10 @@ class ConfigCollector:
         if not pod.spec or not pod.spec.containers:
             return None
         
-        container = pod.spec.containers[0]
+        container = next(
+            (c for c in pod.spec.containers if c.name == container_name),
+            pod.spec.containers[0],
+        )
         
         # Parse image
         image = container.image or ""
