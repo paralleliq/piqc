@@ -468,3 +468,53 @@ class TestContainerHasCommand:
         pod.spec.containers[0].command = ["vllm", "serve"]
 
         assert DeploymentDiscovery().analyze_pod(pod).container_has_command is True
+
+
+class TestMainContainer:
+    """Sidecars injected before the vLLM container (issue #48)."""
+
+    @staticmethod
+    def _pod(containers: list[V1Container]) -> V1Pod:
+        return V1Pod(
+            metadata=V1ObjectMeta(name="vllm-abc", namespace="default", labels={}),
+            spec=V1PodSpec(containers=containers),
+        )
+
+    def test_vllm_container_after_linkerd_proxy(self) -> None:
+        proxy = V1Container(
+            name="linkerd-proxy",
+            image="cr.l5d.io/linkerd/proxy:edge-24.1.1",
+            args=["--proxy-flag"],
+            resources=V1ResourceRequirements(requests={"cpu": "100m"}),
+        )
+        vllm = V1Container(
+            name="vllm",
+            image="vllm/vllm-openai:v0.6.0",
+            args=["--model", "meta-llama/Llama-3.1-8B", "--tensor-parallel-size", "2"],
+            resources=V1ResourceRequirements(requests={"cpu": "8"}),
+        )
+
+        deployment = DeploymentDiscovery().analyze_pod(self._pod([proxy, vllm]))
+
+        assert deployment is not None
+        assert deployment.container_name == "vllm"
+        assert deployment.container_image == "vllm/vllm-openai:v0.6.0"
+        assert "--tensor-parallel-size" in deployment.container_args
+        assert deployment.cpu_request == "8"
+
+    def test_gpu_container_when_nothing_looks_like_vllm(self) -> None:
+        proxy = V1Container(name="istio-proxy", image="docker.io/istio/proxyv2:1.20.0")
+        server = V1Container(
+            name="server",
+            image="registry.example.com/llm-server:1.0",
+            resources=V1ResourceRequirements(limits={"nvidia.com/gpu": "1"}),
+        )
+
+        main = DeploymentDiscovery()._get_main_container(self._pod([proxy, server]))
+
+        assert main.name == "server"
+
+    def test_single_container_unchanged(self) -> None:
+        pod = create_mock_pod(image="vllm/vllm-openai:v0.6.0")
+
+        assert DeploymentDiscovery().analyze_pod(pod).container_name == "main"
