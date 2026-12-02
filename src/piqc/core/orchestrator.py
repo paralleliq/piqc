@@ -875,14 +875,14 @@ class ScanOrchestrator:
         if not nodes:
             return []
 
-        # Sum GPU requests per node across all running pods (all namespaces)
+        # Sum GPU requests per node across all running pods (all namespaces).
+        # If the pod list fails, let it raise: scan() turns that into a
+        # warning and skips this analysis, instead of treating every GPU
+        # node as having zero allocations.
         allocated_per_node: dict[str, int] = {}
-        try:
-            all_pods = self.k8s_client.list_all_pods(
-                field_selector="status.phase=Running",
-            )
-        except Exception:
-            all_pods = []
+        all_pods = self.k8s_client.list_all_pods(
+            field_selector="status.phase=Running",
+        )
 
         # Nodes running a pod that reaches the GPU through the NVIDIA runtime
         # without requesting nvidia.com/gpu (e.g. vLLM pods sharing one GPU
