@@ -202,6 +202,14 @@ class PIQCGenerator:
                 observed_at=self._timestamp,
             ),
         }
+        # Left out when the node's labels don't say spot or on-demand.
+        if node.capacity_type is not None:
+            facts["hardware.capacityType"] = FactValue(
+                value=node.capacity_type,
+                source=Source(type=SourceType.K8S_API, method="node_labels"),
+                data_confidence=Confidence.HIGH,
+                observed_at=self._timestamp,
+            )
 
         return WorkloadObject(
             workload_id=workload_id,
@@ -1313,7 +1321,9 @@ class PIQCGenerator:
         workload_placements: dict[str, WorkloadPlacement],
     ) -> None:
         """placement.nodeCount / node.gpuCount -- tensor_parallel_cross_node_v1's
-        two facts, from Orchestrator._analyze_workload_placement(). Looked
+        two facts -- and hardware.capacityType ("spot" if any of the
+        workload's pods is on a spot node), from
+        Orchestrator._analyze_workload_placement(). Looked
         up by "namespace/name" since the WorkloadPlacement was computed
         against the InferenceDeployment this ModelSpec came from, not the
         spec itself (see that method's own docstring for why).
@@ -1337,6 +1347,13 @@ class PIQCGenerator:
             facts["node.gpuCount"] = FactValue(
                 value=placement.node_gpu_count,
                 source=Source(type=SourceType.K8S_API, method="node_status"),
+                data_confidence=Confidence.HIGH,
+                observed_at=self._timestamp,
+            )
+        if placement.capacity_type is not None:
+            facts["hardware.capacityType"] = FactValue(
+                value=placement.capacity_type,
+                source=Source(type=SourceType.K8S_API, method="node_labels"),
                 data_confidence=Confidence.HIGH,
                 observed_at=self._timestamp,
             )

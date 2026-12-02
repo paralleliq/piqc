@@ -12,7 +12,12 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from piqc.core.orchestrator import FragmentedNodeInfo, PendingGPUPod, UnallocatedNodeInfo
+from piqc.core.orchestrator import (
+    FragmentedNodeInfo,
+    PendingGPUPod,
+    UnallocatedNodeInfo,
+    WorkloadPlacement,
+)
 from piqc.models.coverage import CoverageCheck, CoverageReport
 from piqc.models.modelspec import ModelSpec
 from piqc.utils.logger import get_logger
@@ -22,7 +27,8 @@ logger = get_logger(__name__)
 
 
 # On-demand cloud GPU cost estimates (USD/hr per GPU).
-# Users can override with --gpu-cost.
+# Users can override with --gpu-cost. There are no spot rates here: spot
+# GPUs are priced at these on-demand rates and labelled as an upper bound.
 _GPU_COST_PER_HOUR: dict[str, float] = {
     "H100-SXM5-80GB": 5.00,
     "H100-NVL": 4.50,
@@ -178,6 +184,7 @@ class TableGenerator:
         node_cost_override: Optional[float] = None,
         fragmented_nodes: Optional[list[FragmentedNodeInfo]] = None,
         pending_gpu_pods: Optional[list[PendingGPUPod]] = None,
+        workload_placements: Optional[dict[str, WorkloadPlacement]] = None,
     ) -> None:
         """
         Generate and print a summary table of all ModelSpecs.
@@ -189,6 +196,8 @@ class TableGenerator:
             node_cost_override: Optional $/GPU/hr override for unallocated node GPUs.
             fragmented_nodes: Nodes with stranded GPU slots too small for any model.
             pending_gpu_pods: Pods waiting for GPU resources that cannot be scheduled.
+            workload_placements: Per-deployment placement, keyed by
+                "namespace/name"; used to mark deployments on spot nodes.
         """
         if not modelspecs:
             self.console.print("[dim]No inference deployments found[/dim]")
@@ -197,6 +206,7 @@ class TableGenerator:
                 self.print_waste_summary(
                     modelspecs, gpu_cost_override, unallocated_nodes,
                     node_cost_override, fragmented_nodes, pending_gpu_pods,
+                    workload_placements,
                 )
             return
 
@@ -232,6 +242,7 @@ class TableGenerator:
         any_misplaced = False
         any_unknown = False
         any_stale = False
+        any_spot = False
         for spec in modelspecs:
             model_name = spec.model.name or spec.metadata.name
             if len(model_name) > 30:
@@ -245,6 +256,11 @@ class TableGenerator:
             cost_hr, idle_day = self._compute_deployment_costs(spec, gpu_cost_override)
 
             cost_str = f"${cost_hr:.2f}" if cost_hr is not None else "[dim]N/A[/dim]"
+            if cost_hr is not None and self._spot_at_list_price(
+                spec, workload_placements, gpu_cost_override
+            ):
+                any_spot = True
+                cost_str += " [yellow]spot*[/yellow]"
             idle_str = self._format_idle_cost(idle_day, spec)
 
             mfu = self._compute_mfu(spec)
@@ -280,7 +296,7 @@ class TableGenerator:
 
         self.console.print()
         self.console.print(table)
-        if any_misplaced or any_unknown or any_stale:
+        if any_misplaced or any_unknown or any_stale or any_spot:
             legend = []
             if any_misplaced:
                 legend.append("[yellow]⚠[/yellow] tier larger than this model requires")
@@ -288,8 +304,13 @@ class TableGenerator:
                 legend.append("[dim]?[/dim] model size unknown — fit not checked")
             if any_stale:
                 legend.append(f"[yellow]Age[/yellow] running {_STALE_AGE_DAYS}+ days — confirm it's still needed")
+            if any_spot:
+                legend.append("[yellow]spot*[/yellow] spot node priced at the on-demand list rate (an upper bound)")
             self.console.print(f"  [dim]{'   ·   '.join(legend)}[/dim]")
-        self.print_waste_summary(modelspecs, gpu_cost_override, unallocated_nodes, node_cost_override, fragmented_nodes, pending_gpu_pods)
+        self.print_waste_summary(
+            modelspecs, gpu_cost_override, unallocated_nodes, node_cost_override,
+            fragmented_nodes, pending_gpu_pods, workload_placements,
+        )
         self.console.print()
     
     def generate_detailed_table(self, modelspec: ModelSpec) -> None:
@@ -404,6 +425,19 @@ class TableGenerator:
             if key.upper() in gpu_upper:
                 return cost
         return _DEFAULT_GPU_COST_PER_HOUR
+
+    @staticmethod
+    def _spot_at_list_price(
+        spec: ModelSpec,
+        workload_placements: Optional[dict[str, WorkloadPlacement]],
+        gpu_cost_override: Optional[float],
+    ) -> bool:
+        """True if the deployment runs on spot capacity but is priced from the
+        built-in on-demand table (no --gpu-cost override)."""
+        if gpu_cost_override is not None or not workload_placements:
+            return False
+        placement = workload_placements.get(f"{spec.metadata.namespace}/{spec.metadata.name}")
+        return placement is not None and placement.capacity_type == "spot"
 
     def _estimate_gpu_peak_tflops(self, gpu_type: str) -> float:
         """Return theoretical peak TFLOPS (bf16) for a single GPU."""
@@ -544,16 +578,21 @@ class TableGenerator:
         node_cost_override: Optional[float] = None,
         fragmented_nodes: Optional[list[FragmentedNodeInfo]] = None,
         pending_gpu_pods: Optional[list[PendingGPUPod]] = None,
+        workload_placements: Optional[dict[str, WorkloadPlacement]] = None,
     ) -> None:
         """Print a cost summary panel below the table."""
         total_cost_hr = 0.0
         idle_day = 0.0
         missing_util = 0
+        spot_deployments = 0
+        spot_node_names: set[str] = set()
 
         for spec in modelspecs:
             cost_hr, spec_idle_day = self._compute_deployment_costs(spec, gpu_cost_override)
             if cost_hr is not None:
                 total_cost_hr += cost_hr
+                if self._spot_at_list_price(spec, workload_placements, gpu_cost_override):
+                    spot_deployments += 1
             if spec_idle_day is not None:
                 idle_day += spec_idle_day
             elif spec.resources.gpus:
@@ -567,8 +606,11 @@ class TableGenerator:
         for node in (unallocated_nodes or []):
             if node.node_name in fragmented_node_names:
                 continue
-            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override if node_cost_override is not None else gpu_cost_override)
+            node_override = node_cost_override if node_cost_override is not None else gpu_cost_override
+            rate = self._estimate_gpu_cost(node.gpu_type, node_override)
             dark_day += rate * node.unallocated_gpus * 24.0
+            if node.capacity_type == "spot" and node_override is None:
+                spot_node_names.add(node.node_name)
             dark_gpu_count += node.unallocated_gpus
 
         # Category 3: tier misplacement (model on a higher GPU tier than required)
@@ -591,8 +633,11 @@ class TableGenerator:
         frag_day = 0.0
         frag_gpu_count = 0
         for node in (fragmented_nodes or []):
-            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override if node_cost_override is not None else gpu_cost_override)
+            node_override = node_cost_override if node_cost_override is not None else gpu_cost_override
+            rate = self._estimate_gpu_cost(node.gpu_type, node_override)
             frag_day += rate * node.stranded_gpus * 24.0
+            if node.capacity_type == "spot" and node_override is None:
+                spot_node_names.add(node.node_name)
             frag_gpu_count += node.stranded_gpus
 
         total_leak_day = idle_day + dark_day + misplaced_day + frag_day
@@ -668,6 +713,18 @@ class TableGenerator:
             lines.append(
                 f"\n  Avg MFU (active deployments) : [{mfu_color}]{avg_mfu:.1f}%[/{mfu_color}]"
                 f"  [dim](healthy range: 30–60%)[/dim]"
+            )
+
+        if spot_deployments or spot_node_names:
+            on_spot = []
+            if spot_deployments:
+                on_spot.append(f"{spot_deployments} deployment(s)")
+            if spot_node_names:
+                on_spot.append(f"{len(spot_node_names)} idle node(s)")
+            lines.append(
+                f"\n  [yellow]Spot capacity[/yellow]: {', '.join(on_spot)} on spot."
+                f" Priced at the on-demand list rate, so those figures are an upper bound, not the actual bill."
+                f"\n  [dim]Pass --gpu-cost / --node-cost with your spot rate for a closer estimate.[/dim]"
             )
 
         if missing_util > 0:
