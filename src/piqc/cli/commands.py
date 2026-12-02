@@ -444,8 +444,10 @@ def scan(
             console.print(f"       ... and {len(result.warnings) - 10} more")
         console.print()
     
-    # Generate output
-    if result.modelspecs:
+    # Generate output. Idle GPU nodes and pending GPU pods are waste worth
+    # reporting and bundling even when no inference deployment is running.
+    has_gpu_findings = bool(result.unallocated_nodes or result.pending_gpu_pods)
+    if result.modelspecs or has_gpu_findings:
         # Show hint for unknown-runtime deployments
         unknown = [s for s in result.modelspecs if s.engine.name == "unknown"]
         if unknown:
@@ -454,6 +456,14 @@ def scan(
                 f"(TGI / Triton / other). Run with --verbose to inspect.[/yellow]"
             )
             console.print()
+
+        # yaml/json write only modelspec files, so show the idle capacity here.
+        if not result.modelspecs and output_format != "table":
+            print_info("No inference deployments found.")
+            TableGenerator(console).print_waste_summary(
+                [], gpu_cost, result.unallocated_nodes, node_cost,
+                result.fragmented_nodes, result.pending_gpu_pods,
+            )
 
         if output_format == "table":
             # Table output to console
@@ -467,7 +477,7 @@ def scan(
                 pending_gpu_pods=result.pending_gpu_pods,
             )
         
-        elif output_format == "yaml":
+        elif output_format == "yaml" and result.modelspecs:
             yaml_gen = YAMLGenerator()
             if combined:
                 output_file = f"{output}/modelspecs.yaml"
@@ -480,7 +490,7 @@ def scan(
                 console.print(f"       Directory: {output}")
                 console.print(f"       Files: {len(files)} ModelSpec file(s)")
         
-        elif output_format == "json":
+        elif output_format == "json" and result.modelspecs:
             json_gen = JSONGenerator()
             if combined:
                 output_file = f"{output}/modelspecs.json"

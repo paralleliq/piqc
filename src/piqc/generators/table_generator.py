@@ -191,6 +191,12 @@ class TableGenerator:
         """
         if not modelspecs:
             self.console.print("[dim]No inference deployments found[/dim]")
+            # Idle GPU nodes and pending GPU pods are still waste to report.
+            if unallocated_nodes or pending_gpu_pods:
+                self.print_waste_summary(
+                    modelspecs, gpu_cost_override, unallocated_nodes,
+                    node_cost_override, fragmented_nodes, pending_gpu_pods,
+                )
             return
 
         # This table has 10 columns - below this width Rich crushes every
