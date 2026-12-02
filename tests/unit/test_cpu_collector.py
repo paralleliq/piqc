@@ -199,3 +199,37 @@ class TestCgroupCPU:
         command = k8s_client.exec_in_pod.call_args.kwargs["command"][-1]
         assert "/sys/fs/cgroup/cpu.stat" in command
         assert "/sys/fs/cgroup/cpu.max" in command
+
+    def test_command_needs_no_tools_beyond_cat(self) -> None:
+        """A missing grep/cut would print "not found" on stderr, which
+        collect() reads as "no shell" and drops even the /proc/stat numbers."""
+        from piqc.collectors.cpu_collector import _SNAPSHOT_COMMAND
+
+        for tool in ("grep", "cut", "awk", "sed", "|"):
+            assert tool not in _SNAPSHOT_COMMAND
+
+    def test_command_reads_cgroup_v2_usage_with_shell_builtins(self, tmp_path) -> None:
+        """Run the real command with sh against a fake cgroup dir, with only
+        cat on PATH."""
+        import os
+        import shutil
+        import subprocess
+
+        from piqc.collectors.cpu_collector import _SNAPSHOT_COMMAND
+
+        sh, cat = shutil.which("sh"), shutil.which("cat")
+        if not sh or not cat:
+            pytest.skip("no sh/cat")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        os.symlink(cat, bin_dir / "cat")
+        (tmp_path / "cpu.stat").write_text("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n")
+        (tmp_path / "cpu.max").write_text("400000 100000\n")
+        command = _SNAPSHOT_COMMAND.replace("/sys/fs/cgroup", str(tmp_path))
+        result = subprocess.run([sh, "-c", command], capture_output=True, text=True, env={"PATH": str(bin_dir)})
+        out = result.stdout
+
+        assert "not found" not in result.stderr
+
+        assert "piqc_cg2_usage_usec 123456" in out.splitlines()
+        assert "piqc_cg2_cpu_max 400000 100000" in out.splitlines()

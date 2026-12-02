@@ -34,10 +34,14 @@ _SNAPSHOT_MARKER = "---PIQC-CPU-SNAPSHOT---"
 # cfs quota/period. Each value is echoed on its own prefixed line; a missing
 # file just leaves the line empty. /proc/uptime gives the real elapsed time
 # between the two snapshots (sleep alone doesn't include exec overhead).
+# Only cat (which /proc/stat already needs) and shell builtins, with stderr
+# silenced: a missing tool's "not found" on stderr would otherwise read as
+# "no shell" and drop the /proc/stat fallback too.
 _SNAPSHOT_COMMAND = (
     "cat /proc/stat; "
     "echo \"piqc_uptime $(cat /proc/uptime 2>/dev/null)\"; "
-    "echo \"piqc_cg2_usage_usec $(grep '^usage_usec ' /sys/fs/cgroup/cpu.stat 2>/dev/null | cut -d' ' -f2)\"; "
+    "{ while read -r k v; do [ \"$k\" = usage_usec ] && echo \"piqc_cg2_usage_usec $v\"; done "
+    "< /sys/fs/cgroup/cpu.stat; } 2>/dev/null; "
     "echo \"piqc_cg2_cpu_max $(cat /sys/fs/cgroup/cpu.max 2>/dev/null)\"; "
     "echo \"piqc_cg1_usage_ns $(cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null)\"; "
     "echo \"piqc_cg1_quota_us $(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null)\"; "
