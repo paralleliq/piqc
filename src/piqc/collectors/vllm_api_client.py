@@ -201,14 +201,17 @@ class PrometheusMetricsParser:
         for hist_name, hist_data in histograms.items():
             buckets = sorted(hist_data['buckets'], key=lambda x: x[0])
             if buckets:
-                percentiles = self._calculate_percentiles(buckets)
-                metrics[f'{hist_name}_percentiles'] = percentiles
                 # Raw cumulative counts per bucket edge (summed across label
                 # sets), so two scrapes can be diffed into a recent window.
                 summed: dict[float, float] = {}
                 for le, count in buckets:
                     summed[le] = summed.get(le, 0.0) + count
                 metrics[f'{hist_name}_buckets'] = summed
+                # Percentiles from the summed counts: with several series
+                # (data-parallel engines) the raw list repeats each edge.
+                metrics[f'{hist_name}_percentiles'] = self._calculate_percentiles(
+                    sorted(summed.items())
+                )
 
         return metrics
 
@@ -577,6 +580,18 @@ class VLLMAPIClient:
         except (TypeError, ValueError):
             return default
 
+    @classmethod
+    def _mean(cls, value: Any, default: float = 0.0) -> float:
+        """Like _scalar, but averages a labeled dict instead of summing it.
+
+        For gauges that are a fraction per series (KV cache usage, hit
+        rate): with data-parallel engines (engine="0", "1", ...) summing
+        them gives values over 100%.
+        """
+        if isinstance(value, dict):
+            return sum(value.values()) / len(value) if value else default
+        return cls._scalar(value, default)
+
     def _get(self, parsed: dict[str, Any], *keys: str) -> Any:
         """Return first non-None value from parsed dict for given keys."""
         for key in keys:
@@ -671,12 +686,12 @@ class VLLMAPIClient:
 
         # Cache metrics
         # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first
-        metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
+        metrics.cache.gpu_cache_usage_percent = self._mean(self._get(parsed,
             'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
             'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc'))
-        metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
+        metrics.cache.cpu_cache_usage_percent = self._mean(self._get(parsed,
             'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
-        metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
+        metrics.cache.prefix_cache_hit_rate = self._mean(self._get(parsed,
             'vllm:cpu_prefix_cache_hit_rate', 'vllm_cpu_prefix_cache_hit_rate'))
         # Counters are exposed with a _total suffix; the parser keeps names as-is
         metrics.cache.prefix_cache_queries = int(s(self._get(parsed,

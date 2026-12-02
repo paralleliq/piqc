@@ -73,7 +73,7 @@ Run `piqc scan` against your cluster and get an instant cost report:
 ╭──────────────────────────────────── Cost Summary ──────────────────────────────────────╮
 │   Total GPU spend rate      : $95.85/hr                                                │
 │                                                                                        │
-│   Leased & idle (util <60%) : $2,033.95/day  (low utilization — may reflect traffic    │
+│   Leased & idle GPU time    : $2,033.95/day  (low utilization — may reflect traffic    │
 │ patterns; worth investigating)                                                         │
 │   Unallocated nodes         : $1,152.00/day  (12 GPU(s) with no pods scheduled)        │
 │   Tier misplacement         :   $721.20/day  (3 model(s) on oversized GPU tier)        │

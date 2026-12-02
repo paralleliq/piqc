@@ -51,7 +51,8 @@ class GPUMetrics:
         if mb_value is None:
             return None
         if mb_value >= 1024:
-            return f"{mb_value // 1024}GB"
+            # Round, don't floor: an H100 reports 81559 MiB, which is 80GB, not 79GB
+            return f"{round(mb_value / 1024)}GB"
         return f"{mb_value}MB"
 
 

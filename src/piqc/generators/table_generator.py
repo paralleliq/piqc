@@ -453,7 +453,8 @@ class TableGenerator:
         Return (cost_per_hr, idle_cost_per_day) for the deployment.
 
         cost_per_hr  — total GPU spend across all replicas.
-        idle_cost_per_day — GPU dollars being wasted (util < threshold).
+        idle_cost_per_day — GPU dollars spent on unused GPU time (1 - avg util),
+        for every deployment, not only those under the idle threshold.
         Either value is None when data is insufficient.
         """
         gpus = spec.resources.gpus
@@ -568,7 +569,7 @@ class TableGenerator:
 
         if idle_day > 0:
             lines.append(
-                f"  Leased & idle (util <{_IDLE_THRESHOLD}%) : [bold red]${idle_day:,.2f}/day[/bold red]"
+                f"  Leased & idle GPU time   : [bold red]${idle_day:,.2f}/day[/bold red]"
                 f"  [dim](low utilization — may reflect traffic patterns; worth investigating)[/dim]"
             )
         if dark_day > 0:
