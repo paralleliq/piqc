@@ -7,6 +7,7 @@ CLI arguments, and volume mounts.
 
 import json
 import re
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
@@ -122,6 +123,11 @@ CLI_ARG_MAPPING = {
 }
 
 BOOLEAN_FIELDS = ("trust_remote_code", "enforce_eager", "enable_chunked_prefill")
+
+# Shell flags that take a script string: sh -c, bash -lc, sh -ec, ...
+_SHELL_C_FLAG = re.compile(r"^-[a-z]*c$")
+# Launchers and scripts that can come first in command+args; never a model name
+_LAUNCHER = re.compile(r"^(python[\d.]*|sh|bash|vllm)$|\.(sh|py)$")
 BOOLEAN_LITERALS = ("true", "false", "1", "0", "yes", "no")
 
 
@@ -292,6 +298,7 @@ class VLLMCollector:
     def _parse_cli_args(self, args: list[str]) -> dict[str, Any]:
         """Parse CLI arguments into config values."""
         values: dict[str, Any] = {}
+        args = self._split_shell_scripts(args)
         
         i = 0
         while i < len(args):
@@ -333,8 +340,41 @@ class VLLMCollector:
                     i += 1
             
             i += 1
+
+        # `vllm serve <model>` takes the model as a positional argument, and
+        # vLLM lets it win over --model
+        model = self._positional_model(args)
+        if model:
+            values["model_name"] = model
         
         return values
+
+    @staticmethod
+    def _split_shell_scripts(args: list[str]) -> list[str]:
+        """Split the script string of `sh -c "<script>"` into tokens."""
+        out: list[str] = []
+        for i, arg in enumerate(args):
+            if i > 0 and _SHELL_C_FLAG.match(args[i - 1]):
+                try:
+                    out.extend(shlex.split(arg))
+                except ValueError:
+                    out.extend(arg.split())
+            else:
+                out.append(arg)
+        return out
+
+    @staticmethod
+    def _positional_model(args: list[str]) -> Optional[str]:
+        """Model passed positionally: the token right after `serve`, or the
+        first arg when the image entrypoint is `vllm serve` (args only)."""
+        if "serve" in args:
+            i = args.index("serve")
+            nxt = args[i + 1] if i + 1 < len(args) else ""
+            return nxt if nxt and not nxt.startswith("-") else None
+        if args and not args[0].startswith("-"):
+            if not _LAUNCHER.search(args[0].rsplit("/", 1)[-1]):
+                return args[0]
+        return None
     
     def _parse_value(self, field_name: str, raw_value: str) -> Any:
         """Parse a raw string value into the appropriate type."""

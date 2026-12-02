@@ -238,6 +238,42 @@ class TestVLLMCollector:
         assert config.kv_role is None
         assert config.kv_connector == "SomeConnector"
 
+    def test_positional_model_after_serve(self) -> None:
+        """`vllm serve <model>` passes the model positionally (issue #47)."""
+        collector = VLLMCollector()
+        args = ["vllm", "serve", "meta-llama/Llama-3.1-8B-Instruct", "--tensor-parallel-size", "2"]
+
+        config = collector.collect({}, args)
+
+        assert config.model_name == "meta-llama/Llama-3.1-8B-Instruct"
+        assert config.tensor_parallel_size == 2
+
+    def test_positional_model_args_only(self) -> None:
+        """vllm/vllm-openai's entrypoint is `vllm serve`, so args start with the model."""
+        collector = VLLMCollector()
+
+        config = collector.collect({}, ["meta-llama/Llama-3.1-8B-Instruct", "--tensor-parallel-size", "2"])
+
+        assert config.model_name == "meta-llama/Llama-3.1-8B-Instruct"
+        assert config.tensor_parallel_size == 2
+
+    def test_sh_c_script_is_parsed(self) -> None:
+        collector = VLLMCollector()
+        args = ["sh", "-c", "vllm serve 'Qwen/Qwen2.5-7B' --tensor-parallel-size 4 --dtype bfloat16"]
+
+        config = collector.collect({}, args)
+
+        assert config.model_name == "Qwen/Qwen2.5-7B"
+        assert config.tensor_parallel_size == 4
+        assert config.precision == "bfloat16"
+
+    def test_launcher_is_not_a_model(self) -> None:
+        collector = VLLMCollector()
+
+        assert collector.collect({}, ["/entrypoint.sh", "--tensor-parallel-size", "2"]).model_name is None
+        assert collector.collect({}, ["python3", "-m", "vllm.entrypoints.openai.api_server"]).model_name is None
+        assert collector.collect({}, ["vllm", "serve", "--model", "m"]).model_name == "m"
+
 
 class TestVLLMParser:
     """Tests for VLLMParser."""
