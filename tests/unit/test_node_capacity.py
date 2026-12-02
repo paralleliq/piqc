@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 from kubernetes.client import (
     V1Container,
     V1EnvVar,
@@ -14,6 +15,9 @@ from kubernetes.client import (
     V1ResourceRequirements,
 )
 
+from kubernetes.client.exceptions import ApiException
+
+from piqc.core.k8s_client import K8sClient
 from piqc.core.orchestrator import ScanOrchestrator
 
 
@@ -139,3 +143,23 @@ class TestScheduledPendingPods:
         result = self._analyze_with_phases([pod])
         assert len(result) == 1
         assert result[0].unallocated_gpus == 1
+
+
+class TestPodListFailure:
+    """A failed pod list must not read as 'no GPUs allocated' (#52)."""
+
+    def test_pod_list_error_raises_instead_of_reporting_all_nodes_unallocated(self):
+        k8s_client = MagicMock()
+        k8s_client.list_nodes.return_value = [_make_node(gpus=8)]
+        k8s_client.list_all_pods.side_effect = RuntimeError("timed out")
+        with pytest.raises(RuntimeError):
+            ScanOrchestrator(k8s_client=k8s_client)._analyze_node_capacity()
+
+    def test_list_all_pods_raises_on_server_error(self):
+        client = K8sClient.__new__(K8sClient)
+        client.timeout = 5
+        client.MAX_RETRIES = 1
+        client.core_api = MagicMock()
+        client.core_api.list_pod_for_all_namespaces.side_effect = ApiException(status=500, reason="boom")
+        with pytest.raises(ApiException):
+            client.list_all_pods(field_selector="status.phase=Running")
