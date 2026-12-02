@@ -128,3 +128,108 @@ class TestCPUCollectorCollect:
         stdout = f"garbage\n{_SNAPSHOT_MARKER}\nmore garbage"
         collector = self._collector((stdout, ""))
         assert collector.collect(pod_name="pod-a", namespace="inference") is None
+
+
+class TestCgroupCPU:
+    """A pod's CPU numbers come from its cgroup, not host-wide /proc/stat (#59)."""
+
+    # Host /proc/stat: 2 node cores at 50% (see SNAPSHOT_A/B above).
+    @staticmethod
+    def _stdout(cgroup_a: str, cgroup_b: str) -> str:
+        return f"{SNAPSHOT_A}\n{cgroup_a}\n{_SNAPSHOT_MARKER}\n{SNAPSHOT_B}\n{cgroup_b}"
+
+    def _collect(self, stdout: str):
+        k8s_client = MagicMock()
+        k8s_client.exec_in_pod.return_value = (stdout, "")
+        return CPUCollector(k8s_client=k8s_client, sample_interval=0.01).collect(
+            pod_name="pod-a", namespace="inference"
+        )
+
+    def test_cgroup_v2_limit_sets_count_and_utilization(self) -> None:
+        # 4 core limit, 2 CPU-seconds used over 1s -> 50% of the pod's limit.
+        stdout = self._stdout(
+            "piqc_uptime 1000.00 0\npiqc_cg2_usage_usec 10000000\npiqc_cg2_cpu_max 400000 100000",
+            "piqc_uptime 1001.00 0\npiqc_cg2_usage_usec 12000000\npiqc_cg2_cpu_max 400000 100000",
+        )
+        metrics = self._collect(stdout)
+        assert metrics is not None
+        assert metrics.cpu_count == 4
+        assert metrics.utilization_percent == pytest.approx(50.0)
+
+    def test_cgroup_v2_idle_pod_on_busy_node(self) -> None:
+        stdout = self._stdout(
+            "piqc_uptime 1000.00 0\npiqc_cg2_usage_usec 10000000\npiqc_cg2_cpu_max 400000 100000",
+            "piqc_uptime 1001.00 0\npiqc_cg2_usage_usec 10040000\npiqc_cg2_cpu_max 400000 100000",
+        )
+        metrics = self._collect(stdout)
+        assert metrics.utilization_percent == pytest.approx(1.0)
+
+    def test_cgroup_v2_no_limit_uses_node_cores(self) -> None:
+        # 0.5 CPU-seconds over 1s with no limit, 2 node cores -> 25%.
+        stdout = self._stdout(
+            "piqc_uptime 1000.00 0\npiqc_cg2_usage_usec 0\npiqc_cg2_cpu_max max 100000",
+            "piqc_uptime 1001.00 0\npiqc_cg2_usage_usec 500000\npiqc_cg2_cpu_max max 100000",
+        )
+        metrics = self._collect(stdout)
+        assert metrics.cpu_count == 2
+        assert metrics.utilization_percent == pytest.approx(25.0)
+
+    def test_cgroup_v1_quota(self) -> None:
+        # 1.5 core quota, 0.3 CPU-seconds over 1s -> 20%, count rounds up to 2.
+        stdout = self._stdout(
+            "piqc_uptime 1000.00 0\npiqc_cg2_usage_usec\npiqc_cg2_cpu_max\n"
+            "piqc_cg1_usage_ns 0\npiqc_cg1_quota_us 150000\npiqc_cg1_period_us 100000",
+            "piqc_uptime 1001.00 0\npiqc_cg2_usage_usec\npiqc_cg2_cpu_max\n"
+            "piqc_cg1_usage_ns 300000000\npiqc_cg1_quota_us 150000\npiqc_cg1_period_us 100000",
+        )
+        metrics = self._collect(stdout)
+        assert metrics.cpu_count == 2
+        assert metrics.utilization_percent == pytest.approx(20.0)
+
+    def test_falls_back_to_proc_stat_without_cgroup(self) -> None:
+        stdout = self._stdout("piqc_cg2_usage_usec", "piqc_cg2_usage_usec")
+        metrics = self._collect(stdout)
+        assert metrics.cpu_count == 2
+        assert metrics.utilization_percent == pytest.approx(50.0)
+
+    def test_command_reads_cgroup(self) -> None:
+        k8s_client = MagicMock()
+        k8s_client.exec_in_pod.return_value = ("", "")
+        CPUCollector(k8s_client=k8s_client).collect(pod_name="pod-a", namespace="inference")
+        command = k8s_client.exec_in_pod.call_args.kwargs["command"][-1]
+        assert "/sys/fs/cgroup/cpu.stat" in command
+        assert "/sys/fs/cgroup/cpu.max" in command
+
+    def test_command_needs_no_tools_beyond_cat(self) -> None:
+        """A missing grep/cut would print "not found" on stderr, which
+        collect() reads as "no shell" and drops even the /proc/stat numbers."""
+        from piqc.collectors.cpu_collector import _SNAPSHOT_COMMAND
+
+        for tool in ("grep", "cut", "awk", "sed", "|"):
+            assert tool not in _SNAPSHOT_COMMAND
+
+    def test_command_reads_cgroup_v2_usage_with_shell_builtins(self, tmp_path) -> None:
+        """Run the real command with sh against a fake cgroup dir, with only
+        cat on PATH."""
+        import os
+        import shutil
+        import subprocess
+
+        from piqc.collectors.cpu_collector import _SNAPSHOT_COMMAND
+
+        sh, cat = shutil.which("sh"), shutil.which("cat")
+        if not sh or not cat:
+            pytest.skip("no sh/cat")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        os.symlink(cat, bin_dir / "cat")
+        (tmp_path / "cpu.stat").write_text("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n")
+        (tmp_path / "cpu.max").write_text("400000 100000\n")
+        command = _SNAPSHOT_COMMAND.replace("/sys/fs/cgroup", str(tmp_path))
+        result = subprocess.run([sh, "-c", command], capture_output=True, text=True, env={"PATH": str(bin_dir)})
+        out = result.stdout
+
+        assert "not found" not in result.stderr
+
+        assert "piqc_cg2_usage_usec 123456" in out.splitlines()
+        assert "piqc_cg2_cpu_max 400000 100000" in out.splitlines()
