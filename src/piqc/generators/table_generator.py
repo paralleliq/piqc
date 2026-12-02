@@ -137,6 +137,22 @@ def _parse_param_billions(model_name: str) -> Optional[float]:
     return None
 
 
+def _parse_total_param_billions(model_name: str) -> Optional[float]:
+    """
+    Like _parse_param_billions, but MoE names count all experts (8x7B -> 56B).
+
+    Memory, and so the GPU tier a model needs, depends on total params, not
+    active ones. experts x size overstates the real total a bit (shared
+    attention layers), which is the safe side for a misplacement check.
+    """
+    if not model_name:
+        return None
+    moe = re.search(r"(\d+)x(\d+(?:\.\d+)?)b", model_name, re.IGNORECASE)
+    if moe:
+        return int(moe.group(1)) * float(moe.group(2))
+    return _parse_param_billions(model_name)
+
+
 class TableGenerator:
     """
     Generates formatted console tables from ModelSpec data.
@@ -806,7 +822,7 @@ class TableGenerator:
         if not gpus:
             return False, None, None
 
-        param_billions = _parse_param_billions(spec.model.name or "")
+        param_billions = _parse_total_param_billions(spec.model.name or "")
         if param_billions is None:
             return False, None, None
 
