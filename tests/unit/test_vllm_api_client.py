@@ -569,3 +569,28 @@ def requests_exc(msg: str) -> Exception:
     import requests
 
     return requests.exceptions.ConnectionError(msg)
+
+
+class TestExecContainerName:
+    """kubectl exec must name the container on multi-container pods (issue #48)."""
+
+    def test_kubectl_exec_client_passes_container(self) -> None:
+        from piqc.collectors.vllm_api_client import KubectlExecVLLMClient
+
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ("ok", "")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", container="vllm")
+
+        client._exec_curl("/metrics")
+
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"
+
+    def test_discover_service_passes_container(self) -> None:
+        k8s = Mock()
+        k8s.list_pods.return_value = []
+        k8s.exec_in_pod.return_value = ("200", "")
+
+        result = discover_vllm_service(k8s, "default", "vllm-pod", container="vllm")
+
+        assert result == ("kubectl-exec", 8000)
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"

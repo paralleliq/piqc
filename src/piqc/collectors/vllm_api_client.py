@@ -302,6 +302,7 @@ class KubectlExecVLLMClient:
         port: int = 8000,
         timeout: int = DEFAULT_TIMEOUT,
         scrape_interval: float = SCRAPE_INTERVAL_SECONDS,
+        container: Optional[str] = None,
     ) -> None:
         """
         Initialize kubectl exec-based vLLM client.
@@ -312,10 +313,12 @@ class KubectlExecVLLMClient:
             pod_name: Pod name.
             port: vLLM API port.
             timeout: Request timeout.
+            container: Container to exec into (needed on multi-container pods).
         """
         self.k8s_client = k8s_client
         self.namespace = namespace
         self.pod_name = pod_name
+        self.container = container
         self.port = port
         self.timeout = timeout
         self.scrape_interval = scrape_interval
@@ -341,6 +344,7 @@ class KubectlExecVLLMClient:
                 pod_name=self.pod_name,
                 namespace=self.namespace,
                 command=["python3", "-c", python_cmd],
+                container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
                 return stdout
@@ -353,6 +357,7 @@ class KubectlExecVLLMClient:
                 pod_name=self.pod_name,
                 namespace=self.namespace,
                 command=["curl", "-s", "-m", str(self.timeout), url],
+                container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
                 return stdout
@@ -760,6 +765,7 @@ def discover_vllm_service(
     k8s_client: Any,
     namespace: str,
     pod_name: str,
+    container: Optional[str] = None,
 ) -> Optional[tuple[str, Optional[int]]]:
     """
     Discover vLLM service endpoint for a pod.
@@ -772,6 +778,7 @@ def discover_vllm_service(
         k8s_client: Kubernetes client instance.
         namespace: Pod namespace.
         pod_name: Pod name to find service for.
+        container: Container to exec into (needed on multi-container pods).
 
     Returns:
         Tuple of (access_method, port) where:
@@ -820,6 +827,7 @@ def discover_vllm_service(
                     pod_name=pod_name,
                     namespace=namespace,
                     command=["python3", "-c", python_cmd],
+                    container=container,
                 )
                 if stdout is not None and "executable file not found" not in (stderr or ""):
                     logger.debug(f"Found vLLM API via kubectl exec (python3) on port {port}")
@@ -833,6 +841,7 @@ def discover_vllm_service(
                     pod_name=pod_name,
                     namespace=namespace,
                     command=["curl", "-s", "-m", "3", url],
+                    container=container,
                 )
                 if stdout is not None and "error" not in stdout.lower() and "error" not in (stderr or "").lower():
                     logger.debug(f"Found vLLM API via kubectl exec (curl) on port {port}")

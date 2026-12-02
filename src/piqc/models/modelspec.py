@@ -552,6 +552,9 @@ class InferenceDeployment(BaseModel):
     )
 
     # Raw data for further processing
+    container_name: Optional[str] = Field(
+        None, description="Main (vLLM) container name, used for exec"
+    )
     container_image: Optional[str] = Field(None, description="Container image")
     container_args: list[str] = Field(default_factory=list, description="Container arguments")
     env_vars: dict[str, str] = Field(default_factory=dict, description="Environment variables")
