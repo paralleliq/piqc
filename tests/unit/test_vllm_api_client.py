@@ -388,14 +388,18 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 # TYPE vllm:kv_cache_usage_perc gauge
 vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.26
 """)
-        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.26)
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(26.0)
 
     def test_kv_cache_usage_old_name(self) -> None:
         metrics = self._populate("""
 # TYPE vllm:gpu_cache_usage_perc gauge
 vllm:gpu_cache_usage_perc{model_name="m"} 0.45
 """)
-        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.45)
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(45.0)
+
+    def test_cpu_cache_usage_is_percent(self) -> None:
+        metrics = self._populate("vllm:cpu_cache_usage_perc{model_name=\"m\"} 0.12\n")
+        assert metrics.cache.cpu_cache_usage_percent == pytest.approx(12.0)
 
     def test_prefix_cache_counters_total_suffix(self) -> None:
         """Counters are published with a _total suffix; hit rate is derived from them (#27)."""
