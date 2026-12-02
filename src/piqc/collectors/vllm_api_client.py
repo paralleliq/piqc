@@ -670,10 +670,11 @@ class VLLMAPIClient:
             'vllm:request_success_total', 'vllm_request_success_total')))
 
         # Cache metrics
-        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first
+        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first.
+        # vLLM reports a 0-1 fraction; store a 0-100 percent, which is what we emit.
         metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
             'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
-            'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc'))
+            'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc')) * 100
         metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
             'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
         metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
