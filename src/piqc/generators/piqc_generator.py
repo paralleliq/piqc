@@ -46,8 +46,14 @@ _VERSION_TAG = re.compile(r"^v?\d+\.\d+(\.\d+)*([.+-]?[A-Za-z0-9][A-Za-z0-9.+_-]
 
 
 def version_from_image_tag(tag: Optional[str]) -> Optional[str]:
-    """Return the tag if it looks like a version, else None."""
-    return tag if tag and _VERSION_TAG.match(tag) else None
+    """Return the tag as a version if it looks like one, else None.
+
+    A leading "v" is dropped so it reads like vLLM's /version (v0.34.0 ->
+    0.34.0); suffixes like -cu128 or .post1 are kept.
+    """
+    if not tag or not _VERSION_TAG.match(tag):
+        return None
+    return tag[1:] if tag.startswith("v") else tag
 
 
 class PIQCGenerator:

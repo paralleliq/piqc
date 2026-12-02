@@ -41,7 +41,7 @@ def version_from_response(text: Optional[str]) -> Optional[str]:
     """Return the "version" field of a vLLM /version body, or None."""
     try:
         version = json.loads(text or "").get("version")
-    except (ValueError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         return None
     if isinstance(version, str) and version.strip():
         return version.strip()
@@ -485,12 +485,16 @@ class KubectlExecVLLMClient:
             return []
     
     def get_version(self) -> Optional[str]:
-        """Get the vLLM version from /version via kubectl exec, or None."""
+        """Get the vLLM version from /version via kubectl exec, or None.
+
+        _exec_curl already turns exec failures into None; a body that isn't
+        a JSON object gives None in version_from_response.
+        """
         try:
             return version_from_response(
                 self._exec_curl("/version", timeout=min(self.timeout, VERSION_TIMEOUT_SECONDS))
             )
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             logger.debug(f"/version via kubectl exec failed: {e}")
             return None
 
@@ -640,7 +644,8 @@ class VLLMAPIClient:
             if response.status_code != 200:
                 return None
             return version_from_response(response.text)
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, ValueError, TypeError) as e:
+            # ValueError also covers bad URLs and undecodable bodies
             logger.debug(f"/version failed: {e}")
             return None
 

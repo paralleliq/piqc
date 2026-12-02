@@ -1372,10 +1372,20 @@ class TestEngineVersion:
         fact = self._facts("v0.30.0", "0.34.0")["runtime.engineVersion"]
         assert fact["value"] == "0.34.0"
 
-    @pytest.mark.parametrize("tag", ["v0.34.0", "0.34.0", "0.34.0-cu128", "v0.6.3.post1"])
-    def test_version_like_tag_is_the_fallback(self, tag: str) -> None:
+    @pytest.mark.parametrize(
+        "tag, version",
+        [
+            ("v0.34.0", "0.34.0"),
+            ("0.34.0", "0.34.0"),
+            ("0.34.0-cu128", "0.34.0-cu128"),
+            ("v0.34.0-cu128", "0.34.0-cu128"),
+            ("v0.6.3.post1", "0.6.3.post1"),
+        ],
+    )
+    def test_version_like_tag_is_the_fallback(self, tag: str, version: str) -> None:
+        # Same form as /version: no leading "v", suffixes kept
         fact = self._facts(tag)["runtime.engineVersion"]
-        assert fact["value"] == tag
+        assert fact["value"] == version
         assert fact["source"]["method"] == "container_image_tag"
 
     @pytest.mark.parametrize(

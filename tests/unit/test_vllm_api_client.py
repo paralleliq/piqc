@@ -822,3 +822,55 @@ class TestEngineVersion:
             fact = json.load(f)["objects"][0]["facts"]["runtime.engineVersion"]
         assert fact["value"] == "0.34.0"
         assert fact["source"]["method"] == "GET /version"
+
+    @staticmethod
+    def _http_get(version_effect):
+        """requests.get stand-in: healthy server whose /version misbehaves."""
+        def get(url, **kwargs):
+            if url.endswith("/version"):
+                if isinstance(version_effect, Exception):
+                    raise version_effect
+                return Mock(status_code=200, text=version_effect)
+            if url.endswith("/health"):
+                return Mock(status_code=200)
+            if url.endswith("/metrics"):
+                return Mock(status_code=200, text="vllm:num_requests_running 3\n")
+            return Mock(status_code=404, raise_for_status=Mock(side_effect=requests_exc("404")))
+        return get
+
+    @pytest.mark.parametrize(
+        "version_effect",
+        [ValueError("Invalid URL"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), "[1, 2]", '"0.34.0"', "{"],
+    )
+    def test_version_errors_do_not_break_http_collection(self, version_effect) -> None:
+        with patch("requests.get", side_effect=self._http_get(version_effect)):
+            metrics = VLLMAPIClient("http://localhost:8000", scrape_interval=0).get_runtime_metrics()
+        assert metrics.api_available is True
+        assert metrics.engine_version is None
+        assert metrics.requests.running == 3
+
+    def test_unexpected_error_is_not_swallowed(self) -> None:
+        # Only known non-fatal errors are caught; a real bug still surfaces
+        with patch("requests.get", side_effect=self._http_get(RuntimeError("bug"))):
+            with pytest.raises(RuntimeError):
+                VLLMAPIClient("http://localhost:8000").get_version()
+
+    def test_exec_error_on_version_does_not_break_kubectl_collection(self) -> None:
+        k8s = Mock()
+
+        def exec_in_pod(pod_name, namespace, command, **kwargs):
+            script = command[-1]
+            if "/version" in script:
+                raise RuntimeError("exec stream closed")
+            if "/health" in script:
+                return ("200\n", "")
+            if "/metrics" in script:
+                return ("vllm:num_requests_running 2\n", "")
+            return ("", "")
+
+        k8s.exec_in_pod.side_effect = exec_in_pod
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", port=8000, scrape_interval=0)
+        metrics = client.get_runtime_metrics()
+        assert metrics.api_available is True
+        assert metrics.engine_version is None
+        assert metrics.requests.running == 2
