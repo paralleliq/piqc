@@ -414,7 +414,9 @@ class TableGenerator:
 
         MFU = observed_FLOPS / peak_FLOPS
         observed_FLOPS = 2 × param_count × generation_tokens_per_sec
-        peak_FLOPS     = sum(peak_tflops per GPU) × replicas
+        peak_FLOPS     = sum(peak_tflops per GPU)
+
+        Per replica: generation_tokens_per_sec is scraped from a single pod.
         """
         if not spec.runtime_state or not spec.runtime_state.vllm:
             return None
@@ -433,7 +435,7 @@ class TableGenerator:
         observed_flops = 2.0 * param_billions * 1e9 * gen_tps
         peak_tflops = sum(
             self._estimate_gpu_peak_tflops(gpu.type) for gpu in gpus
-        ) * spec.resources.replicas
+        )
         peak_flops = peak_tflops * 1e12
 
         return min(observed_flops / peak_flops, 1.0)
@@ -447,6 +449,9 @@ class TableGenerator:
         Compute cost per 1K generated tokens.
 
         $/1K tokens = ($/hr / (gen_tokens_per_sec × 3600)) × 1000
+
+        Per replica: generation_tokens_per_sec is scraped from a single pod,
+        so it's divided against one replica's $/hr, not the whole deployment's.
         """
         if not spec.runtime_state or not spec.runtime_state.vllm:
             return None
@@ -457,6 +462,7 @@ class TableGenerator:
         cost_hr, _ = self._compute_deployment_costs(spec, gpu_cost_override)
         if cost_hr is None or cost_hr <= 0:
             return None
+        cost_hr /= spec.resources.replicas
 
         return (cost_hr / (gen_tps * 3600.0)) * 1000.0
 
