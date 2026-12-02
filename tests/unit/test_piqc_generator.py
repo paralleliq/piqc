@@ -351,6 +351,32 @@ class TestFactExtraction:
             assert "vllm.enableChunkedPrefill" in facts
             assert facts["vllm.enableChunkedPrefill"]["value"] is True
 
+    def test_vllm_enable_chunked_prefill_false_is_emitted(self) -> None:
+        generator = PIQCGenerator()
+        modelspec = create_test_modelspec(enable_chunked_prefill=False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = generator.generate([modelspec], tmpdir)
+
+            with open(output_file) as f:
+                data = json.load(f)
+
+            facts = data["objects"][0]["facts"]
+            assert facts["vllm.enableChunkedPrefill"]["value"] is False
+
+    def test_vllm_enable_chunked_prefill_unset_is_omitted(self) -> None:
+        generator = PIQCGenerator()
+        modelspec = create_test_modelspec(enable_chunked_prefill=None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = generator.generate([modelspec], tmpdir)
+
+            with open(output_file) as f:
+                data = json.load(f)
+
+            facts = data["objects"][0]["facts"]
+            assert "vllm.enableChunkedPrefill" not in facts
+
     def test_extract_vllm_kv_role(self) -> None:
         """Test vllm.kvRole fact extraction -- the disaggregated-serving
         topology signal the outcome prediction model and several rules
