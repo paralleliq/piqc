@@ -79,6 +79,9 @@ class PendingGPUPod:
     gpus_needed: int
     pending_minutes: float   # how long the pod has been waiting
     parallelism_strategy: Optional[str] = None  # "tensor" | "pipeline" | None
+    # The pod's own name. pod_name above is the owner (Deployment) name for
+    # display, which replicas share, so it can't identify the pod.
+    raw_pod_name: Optional[str] = None
 
 
 @dataclass
@@ -531,7 +534,8 @@ class ScanOrchestrator:
                             gpu_infos.append(GPUInfo(
                                 index=i,
                                 type=gpu_type,
-                                memory_total="unknown",
+                                memory_total=None,
+                                node=node_name,
                             ))
                         has_gpu_metrics = bool(gpu_infos)
                         logger.debug(f"Inferred GPU type from node labels: {gpu_type}")
@@ -1132,6 +1136,7 @@ class ScanOrchestrator:
                     gpus_needed=gpus_needed,
                     pending_minutes=pending_minutes,
                     parallelism_strategy=parallelism_strategy,
+                    raw_pod_name=raw_name,
                 )
             )
             logger.debug(
