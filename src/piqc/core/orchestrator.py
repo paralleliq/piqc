@@ -875,11 +875,14 @@ class ScanOrchestrator:
         if not nodes:
             return []
 
-        # Sum GPU requests per node across all running pods (all namespaces)
+        # Sum GPU requests per node across all pods bound to a node that
+        # haven't finished (all namespaces). Not just Running: a Pending pod
+        # that is already scheduled (init container downloading weights,
+        # big image pull) holds its GPUs too.
         allocated_per_node: dict[str, int] = {}
         try:
             all_pods = self.k8s_client.list_all_pods(
-                field_selector="status.phase=Running",
+                field_selector="status.phase!=Succeeded,status.phase!=Failed",
             )
         except Exception:
             all_pods = []
@@ -1053,6 +1056,11 @@ class ScanOrchestrator:
 
         for pod in all_pods:
             if not pod.spec:
+                continue
+
+            # Already bound to a node: it holds its GPUs (still starting up,
+            # e.g. pulling an image), so it isn't blocked demand.
+            if pod.spec.node_name:
                 continue
 
             # Sum GPU requests across all containers in this pod

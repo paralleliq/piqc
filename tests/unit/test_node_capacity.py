@@ -10,6 +10,7 @@ from kubernetes.client import (
     V1ObjectMeta,
     V1Pod,
     V1PodSpec,
+    V1PodStatus,
     V1ResourceRequirements,
 )
 
@@ -99,3 +100,42 @@ class TestAnalyzeNodeCapacity:
             )
         ]
         assert len(_analyze([_make_node()], pods)) == 1
+
+
+def _fake_list_all_pods(pods):
+    """Apply status.phase field selectors (=, !=, comma = AND) like the API."""
+    def _list(field_selector=None):
+        result = pods
+        for clause in (field_selector or "").split(","):
+            if not clause:
+                continue
+            if "!=" in clause:
+                value = clause.split("!=", 1)[1]
+                result = [p for p in result if p.status.phase != value]
+            else:
+                value = clause.split("=", 1)[1]
+                result = [p for p in result if p.status.phase == value]
+        return result
+    return _list
+
+
+class TestScheduledPendingPods:
+    """A Pending pod already bound to a node holds its GPUs (#53)."""
+
+    def _analyze_with_phases(self, pods):
+        k8s_client = MagicMock()
+        k8s_client.list_nodes.return_value = [_make_node(gpus=1)]
+        k8s_client.list_all_pods.side_effect = _fake_list_all_pods(pods)
+        return ScanOrchestrator(k8s_client=k8s_client)._analyze_node_capacity()
+
+    def test_scheduled_pending_pod_counts_as_allocated(self):
+        pod = _make_pod("vllm", gpu_request="1")
+        pod.status = V1PodStatus(phase="Pending")
+        assert self._analyze_with_phases([pod]) == []
+
+    def test_finished_pod_does_not_count_as_allocated(self):
+        pod = _make_pod("job", gpu_request="1")
+        pod.status = V1PodStatus(phase="Succeeded")
+        result = self._analyze_with_phases([pod])
+        assert len(result) == 1
+        assert result[0].unallocated_gpus == 1
