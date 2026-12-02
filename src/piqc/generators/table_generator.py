@@ -59,6 +59,7 @@ _GPU_TIER: dict[str, int] = {
     "V100": 2,
     "A100-SXM4-40GB": 3,
     "A100-PCIE-40GB": 3,
+    "TESLA-A100": 3,  # GKE's label for the 40GB A100 (the 80GB one is nvidia-a100-80gb)
     "A100-SXM4-80GB": 4,
     "A100-PCIE-80GB": 4,
     "A100": 4,
