@@ -175,7 +175,7 @@ class TestDataParallelEngines:
 
     def test_kv_cache_usage_is_averaged_not_summed(self):
         metrics = self._populate()
-        assert abs(metrics.cache.gpu_cache_usage_percent - 0.7) < 1e-9
+        assert abs(metrics.cache.gpu_cache_usage_percent - 70.0) < 1e-9
 
     def test_request_counts_are_still_summed(self):
         assert self._populate().requests.running == 7

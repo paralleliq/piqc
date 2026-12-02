@@ -576,8 +576,9 @@ class K8sClient:
                     resource="pods",
                     verb="list",
                 )
-            logger.warning(f"Failed to list pods: {e.reason}")
-            return []
+            # Raise rather than return []: an empty list reads as "no pods",
+            # and callers would treat every node as unallocated.
+            raise
 
     def list_nodes(self) -> list[V1Node]:
         """

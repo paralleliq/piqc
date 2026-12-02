@@ -496,6 +496,7 @@ class DeploymentDiscovery:
         
         # Extract container details
         container = self._get_main_container(pod)
+        container_name = container.name if container else None
         container_image = container.image if container else None
         container_args = list((container.command or []) + (container.args or [])) if container else []
         
@@ -524,6 +525,7 @@ class DeploymentDiscovery:
             pod_names=[pod_name],
             detected_at=datetime.utcnow(),
             created_at=pod.metadata.creation_timestamp,
+            container_name=container_name,
             container_image=container_image,
             container_args=container_args,
             env_vars=env_vars,
@@ -629,10 +631,34 @@ class DeploymentDiscovery:
         return owner[0] if owner else None
 
     def _get_main_container(self, pod: V1Pod) -> Optional[V1Container]:
-        """Get the main container from a pod."""
+        """Get the main container from a pod.
+
+        Injected sidecars (istio-proxy, linkerd-proxy) can come first, so take
+        the container that looks like vLLM, else one that requests a GPU,
+        else the first one.
+        """
         if not pod.spec or not pod.spec.containers:
             return None
-        return pod.spec.containers[0]
+        containers = pod.spec.containers
+        for container in containers:
+            if self._looks_like_vllm(container):
+                return container
+        for container in containers:
+            limits = (container.resources.limits or {}) if container.resources else {}
+            if GPU_RESOURCE_KEYS.intersection(limits):
+                return container
+        return containers[0]
+
+    @staticmethod
+    def _looks_like_vllm(container: V1Container) -> bool:
+        """Same image, entrypoint and CLI flag signals the detector scores."""
+        if any(p.search(container.image or "") for p in VLLM_IMAGE_PATTERNS):
+            return True
+        args = (container.command or []) + (container.args or [])
+        command = " ".join(args)
+        if any(p.search(command) for p in VLLM_ENTRYPOINT_PATTERNS):
+            return True
+        return any(arg.split("=")[0] in VLLM_CLI_INDICATORS for arg in args)
     
     def _extract_env_vars(self, pod: V1Pod) -> dict[str, str]:
         """Extract environment variables from pod containers."""
@@ -676,7 +702,7 @@ class DeploymentDiscovery:
         if not pod.spec or not pod.spec.containers:
             return None
 
-        container = pod.spec.containers[0]
+        container = self._get_main_container(pod)
         if not container.resources or not container.resources.requests:
             return None
 

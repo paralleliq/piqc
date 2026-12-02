@@ -1275,17 +1275,8 @@ class PIQCGenerator:
                     data_confidence=Confidence.HIGH,
                     observed_at=self._timestamp,
                 )
-        else:
-            # No HPA configured - autoscaling disabled
-            facts["autoscaling.enabled"] = FactValue(
-                value=False,
-                source=Source(
-                    type=SourceType.SCANNER,
-                    method="hpa_absence",
-                ),
-                data_confidence=Confidence.HIGH,
-                observed_at=self._timestamp,
-            )
+        # No autoscaling info means HPAs weren't read, not that there is no HPA,
+        # so leave autoscaling.enabled out rather than guess False.
 
     def _extract_placement_facts(
         self,

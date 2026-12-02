@@ -308,10 +308,8 @@ piqc scan [OPTIONS]
 |--------|---------|-------------|
 | `--collect-runtime` | `false` | Collect runtime metrics via vLLM API |
 | `--no-exec` | `false` | Disable pod exec (skip GPU metrics) |
-| `--no-logs` | `false` | Disable log reading |
-| `--aggregate/--no-aggregate` | `aggregate` | Aggregate metrics across pod replicas |
 | `--contribute-benchmarks` | `false` | Contribute anonymized GPU/model performance data to the Paralleliq benchmark dataset |
-| `--coverage` | `false` | Also report what GPU infra, serving framework, and observability tooling this scan could see in your cluster (table output only) |
+| `--coverage` | `false` | Also report what GPU infra, serving framework, and observability tooling this scan could see in your cluster. With `--format json`/`yaml` it is written to `coverage.json`/`coverage.yaml` in the output directory |
 
 When a scan run at an interactive terminal (table output, results found) finishes, piqc asks a one-time, skippable question: whether to send your name/company/email plus a compact scan summary to Paralleliq for a follow-up. Declining is a clean exit — nothing is sent. Scripted, piped, or `--format json`/`yaml` invocations never show this prompt.
 
@@ -328,7 +326,7 @@ When a scan run at an interactive terminal (table output, results found) finishe
 |--------|---------|-------------|
 | `--timeout INT` | `30` | Operation timeout in seconds |
 | `--workers INT` | `10` | Number of parallel workers |
-| `--mode [auto\|remote\|incluster\|dry-run]` | `auto` | Execution mode |
+| `--mode [auto\|remote\|incluster\|dry-run]` | `auto` | Execution mode. `dry-run` skips pod exec and vLLM API calls |
 | `-v, --verbose` | `false` | Enable verbose output |
 | `--debug` | `false` | Enable debug mode with detailed trace |
 

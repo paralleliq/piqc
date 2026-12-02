@@ -137,6 +137,22 @@ def _parse_param_billions(model_name: str) -> Optional[float]:
     return None
 
 
+def _parse_total_param_billions(model_name: str) -> Optional[float]:
+    """
+    Like _parse_param_billions, but MoE names count all experts (8x7B -> 56B).
+
+    Memory, and so the GPU tier a model needs, depends on total params, not
+    active ones. experts x size overstates the real total a bit (shared
+    attention layers), which is the safe side for a misplacement check.
+    """
+    if not model_name:
+        return None
+    moe = re.search(r"(\d+)x(\d+(?:\.\d+)?)b", model_name, re.IGNORECASE)
+    if moe:
+        return int(moe.group(1)) * float(moe.group(2))
+    return _parse_param_billions(model_name)
+
+
 class TableGenerator:
     """
     Generates formatted console tables from ModelSpec data.
@@ -175,6 +191,12 @@ class TableGenerator:
         """
         if not modelspecs:
             self.console.print("[dim]No inference deployments found[/dim]")
+            # Idle GPU nodes and pending GPU pods are still waste to report.
+            if unallocated_nodes or pending_gpu_pods:
+                self.print_waste_summary(
+                    modelspecs, gpu_cost_override, unallocated_nodes,
+                    node_cost_override, fragmented_nodes, pending_gpu_pods,
+                )
             return
 
         # This table has 10 columns - below this width Rich crushes every
@@ -398,7 +420,9 @@ class TableGenerator:
 
         MFU = observed_FLOPS / peak_FLOPS
         observed_FLOPS = 2 × param_count × generation_tokens_per_sec
-        peak_FLOPS     = sum(peak_tflops per GPU) × replicas
+        peak_FLOPS     = sum(peak_tflops per GPU)
+
+        Per replica: generation_tokens_per_sec is scraped from a single pod.
         """
         if not spec.runtime_state or not spec.runtime_state.vllm:
             return None
@@ -417,7 +441,7 @@ class TableGenerator:
         observed_flops = 2.0 * param_billions * 1e9 * gen_tps
         peak_tflops = sum(
             self._estimate_gpu_peak_tflops(gpu.type) for gpu in gpus
-        ) * spec.resources.replicas
+        )
         peak_flops = peak_tflops * 1e12
 
         return min(observed_flops / peak_flops, 1.0)
@@ -431,6 +455,9 @@ class TableGenerator:
         Compute cost per 1K generated tokens.
 
         $/1K tokens = ($/hr / (gen_tokens_per_sec × 3600)) × 1000
+
+        Per replica: generation_tokens_per_sec is scraped from a single pod,
+        so it's divided against one replica's $/hr, not the whole deployment's.
         """
         if not spec.runtime_state or not spec.runtime_state.vllm:
             return None
@@ -441,6 +468,7 @@ class TableGenerator:
         cost_hr, _ = self._compute_deployment_costs(spec, gpu_cost_override)
         if cost_hr is None or cost_hr <= 0:
             return None
+        cost_hr /= spec.resources.replicas
 
         return (cost_hr / (gen_tps * 3600.0)) * 1000.0
 
@@ -538,24 +566,31 @@ class TableGenerator:
         for node in (unallocated_nodes or []):
             if node.node_name in fragmented_node_names:
                 continue
-            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override or gpu_cost_override)
+            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override if node_cost_override is not None else gpu_cost_override)
             dark_day += rate * node.unallocated_gpus * 24.0
             dark_gpu_count += node.unallocated_gpus
 
         # Category 3: tier misplacement (model on a higher GPU tier than required)
+        # Only the used fraction counts: the idle fraction is already in idle_day,
+        # so counting misplacement on it too would bill the same GPU-hours twice.
         misplaced_day = 0.0
         misplaced_count = 0
         for spec in modelspecs:
             is_misplaced, waste, _ = self._compute_misplacement(spec, gpu_cost_override)
             if is_misplaced and waste is not None:
-                misplaced_day += waste
-                misplaced_count += 1
+                utilizations = [g.utilization for g in spec.resources.gpus if g.utilization is not None]
+                if utilizations:
+                    avg_util = sum(utilizations) / len(utilizations)
+                    waste *= min(1.0, max(0.0, avg_util / 100.0))
+                if waste > 0:
+                    misplaced_day += waste
+                    misplaced_count += 1
 
         # Category 4: fragmented GPU slots (stranded, cannot fit any model)
         frag_day = 0.0
         frag_gpu_count = 0
         for node in (fragmented_nodes or []):
-            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override or gpu_cost_override)
+            rate = self._estimate_gpu_cost(node.gpu_type, node_cost_override if node_cost_override is not None else gpu_cost_override)
             frag_day += rate * node.stranded_gpus * 24.0
             frag_gpu_count += node.stranded_gpus
 
@@ -807,7 +842,7 @@ class TableGenerator:
         if not gpus:
             return False, None, None
 
-        param_billions = _parse_param_billions(spec.model.name or "")
+        param_billions = _parse_total_param_billions(spec.model.name or "")
         if param_billions is None:
             return False, None, None
 
