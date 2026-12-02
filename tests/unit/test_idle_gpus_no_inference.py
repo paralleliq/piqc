@@ -49,7 +49,9 @@ def test_summary_table_unchanged_for_empty_cluster() -> None:
     assert "Cost Summary" not in out
 
 
-def _run_scan(tmp_path: Path, result: ScanResult) -> tuple[int, str]:
+def _run_scan(
+    tmp_path: Path, result: ScanResult, extra_args: list[str] | None = None
+) -> tuple[int, str]:
     k8s = MagicMock()
     k8s.get_connection_info.return_value = {"context": "test-ctx", "cluster": "test-cluster"}
     orchestrator = MagicMock()
@@ -58,7 +60,8 @@ def _run_scan(tmp_path: Path, result: ScanResult) -> tuple[int, str]:
         "piqc.cli.commands.ScanOrchestrator", return_value=orchestrator
     ):
         res = CliRunner().invoke(
-            scan, ["--format", "table", "--output-piqc", "-o", str(tmp_path)]
+            scan,
+            extra_args or ["--format", "table", "--output-piqc", "-o", str(tmp_path)],
         )
     return res.exit_code, res.output
 
@@ -82,3 +85,17 @@ def test_scan_without_any_findings_writes_no_bundle(tmp_path: Path) -> None:
     assert exit_code == 0, output
     assert "No inference deployments found" in output
     assert list(tmp_path.glob("*.json")) == []
+
+
+def test_scan_yaml_json_report_idle_nodes_without_modelspecs(tmp_path: Path) -> None:
+    for fmt in ("yaml", "json"):
+        result = ScanResult()
+        result.unallocated_nodes = _idle_nodes()
+        exit_code, output = _run_scan(
+            tmp_path, result, ["--format", fmt, "-o", str(tmp_path)]
+        )
+
+        assert exit_code == 0, output
+        assert "No inference deployments found" in output
+        assert "Unallocated nodes" in output
+        assert list(tmp_path.glob("*")) == []

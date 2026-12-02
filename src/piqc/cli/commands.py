@@ -449,6 +449,14 @@ def scan(
             )
             console.print()
 
+        # yaml/json write only modelspec files, so show the idle capacity here.
+        if not result.modelspecs and output_format != "table":
+            print_info("No inference deployments found.")
+            TableGenerator(console).print_waste_summary(
+                [], gpu_cost, result.unallocated_nodes, node_cost,
+                result.fragmented_nodes, result.pending_gpu_pods,
+            )
+
         if output_format == "table":
             # Table output to console
             table_gen = TableGenerator(console)
