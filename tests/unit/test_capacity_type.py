@@ -32,6 +32,10 @@ from tests.unit.test_piqc_generator import create_test_modelspec
         {"eks.amazonaws.com/capacityType": "SPOT"},
         {"karpenter.sh/capacity-type": "spot"},
         {"kubernetes.azure.com/scalesetpriority": "spot"},
+        {"node.kubernetes.io/lifecycle": "spot"},
+        {"spotinst.io/node-lifecycle": "spot"},
+        # Spot label wins over the managed-pool label.
+        {"cloud.google.com/gke-nodepool": "l4", "cloud.google.com/gke-spot": "true"},
     ],
 )
 def test_spot_labels(labels):
@@ -41,16 +45,32 @@ def test_spot_labels(labels):
 @pytest.mark.parametrize(
     "labels",
     [
-        None,
-        {},
-        {"cloud.google.com/gke-spot": "false"},
         {"eks.amazonaws.com/capacityType": "ON_DEMAND"},
         {"karpenter.sh/capacity-type": "on-demand"},
-        {"kubernetes.azure.com/scalesetpriority": "regular"},
+        {"node.kubernetes.io/lifecycle": "normal"},
+        {"node.kubernetes.io/lifecycle": "on-demand"},
+        {"spotinst.io/node-lifecycle": "od"},
+        {"cloud.google.com/gke-nodepool": "l4"},
+        {"kubernetes.azure.com/agentpool": "gpu", "kubernetes.azure.com/scalesetpriority": "regular"},
     ],
 )
 def test_on_demand_labels(labels):
     assert capacity_type_from_labels(labels) == "on-demand"
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        None,
+        {},
+        {"nvidia.com/gpu.product": "NVIDIA-L4"},
+        # gke-spot=false without the node-pool label isn't evidence either way.
+        {"cloud.google.com/gke-spot": "false"},
+        {"node.kubernetes.io/lifecycle": "something-else"},
+    ],
+)
+def test_unknown_labels_are_unset(labels):
+    assert capacity_type_from_labels(labels) is None
 
 
 def _node(name, labels=None, gpus=1):
@@ -81,6 +101,7 @@ def _deployment(pod_names):
 
 
 SPOT = {"cloud.google.com/gke-spot": "true"}
+ON_DEMAND = {"cloud.google.com/gke-nodepool": "default-pool"}
 
 
 def _placement(pods, nodes, pod_names):
@@ -96,13 +117,25 @@ class TestPlacementCapacityType:
         assert p.capacity_type == "spot"
 
     def test_on_demand_node(self):
-        p = _placement([_pod("vllm-0", "a")], [_node("a")], ["vllm-0"])
+        p = _placement([_pod("vllm-0", "a")], [_node("a", ON_DEMAND)], ["vllm-0"])
         assert p.capacity_type == "on-demand"
+
+    def test_node_with_unknown_labels_leaves_it_unset(self):
+        p = _placement([_pod("vllm-0", "a")], [_node("a")], ["vllm-0"])
+        assert p.capacity_type is None
+
+    def test_on_demand_and_unknown_nodes_leave_it_unset(self):
+        p = _placement(
+            [_pod("vllm-0", "a"), _pod("vllm-1", "b")],
+            [_node("a", ON_DEMAND), _node("b")],
+            ["vllm-0", "vllm-1"],
+        )
+        assert p.capacity_type is None
 
     def test_mixed_nodes_count_as_spot(self):
         p = _placement(
             [_pod("vllm-0", "a"), _pod("vllm-1", "b"), _pod("vllm-2", "b")],
-            [_node("a", SPOT), _node("b")],
+            [_node("a", SPOT), _node("b", ON_DEMAND)],
             ["vllm-0", "vllm-1", "vllm-2"],
         )
         assert p.capacity_type == "spot"
@@ -114,10 +147,12 @@ class TestPlacementCapacityType:
 
 def test_unallocated_node_capacity_type():
     orch = ScanOrchestrator(k8s_client=MagicMock())
-    orch.k8s_client.list_nodes.return_value = [_node("spot-l4", SPOT), _node("od-l4")]
+    orch.k8s_client.list_nodes.return_value = [
+        _node("spot-l4", SPOT), _node("od-l4", ON_DEMAND), _node("bare-l4"),
+    ]
     orch.k8s_client.list_all_pods.return_value = []
     by_name = {n.node_name: n.capacity_type for n in orch._analyze_node_capacity()}
-    assert by_name == {"spot-l4": "spot", "od-l4": "on-demand"}
+    assert by_name == {"spot-l4": "spot", "od-l4": "on-demand", "bare-l4": None}
 
 
 def _bundle(**kwargs):
@@ -155,6 +190,15 @@ def test_capacity_type_fact_on_node_workload():
     assert obj["facts"]["hardware.capacityType"]["value"] == "spot"
 
 
+def test_capacity_type_fact_absent_on_unknown_node_workload():
+    node = UnallocatedNodeInfo(
+        node_name="bare-l4", gpu_type="nvidia-l4", total_gpus=1,
+        allocated_gpus=0, unallocated_gpus=1,
+    )
+    obj = _bundle(modelspecs=[], unallocated_nodes=[node])["objects"][0]
+    assert "hardware.capacityType" not in obj["facts"]
+
+
 def _render(fn, *args, **kwargs) -> str:
     buf = io.StringIO()
     gen = TableGenerator(console=Console(file=buf, width=200, color_system=None))
@@ -180,6 +224,12 @@ def test_table_marks_spot_deployment_as_list_price():
 
 def test_on_demand_deployment_has_no_spot_note():
     placements = {"inference/vllm": WorkloadPlacement(node_count=1, node_gpu_count=1, capacity_type="on-demand")}
+    out = _render("generate_summary_table", [_spot_l4_spec()], workload_placements=placements)
+    assert "spot" not in out.lower()
+
+
+def test_unknown_capacity_has_no_spot_note():
+    placements = {"inference/vllm": WorkloadPlacement(node_count=1, node_gpu_count=1, capacity_type=None)}
     out = _render("generate_summary_table", [_spot_l4_spec()], workload_placements=placements)
     assert "spot" not in out.lower()
 

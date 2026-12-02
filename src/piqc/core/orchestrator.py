@@ -64,7 +64,8 @@ class UnallocatedNodeInfo:
     total_gpus: int      # total GPU capacity on the node
     allocated_gpus: int  # GPUs claimed by running pods
     unallocated_gpus: int
-    capacity_type: str = "on-demand"  # "spot" | "on-demand", from node labels
+    # "spot" | "on-demand" from node labels; None when the labels don't say.
+    capacity_type: Optional[str] = None
 
 
 @dataclass
@@ -102,7 +103,8 @@ class FragmentedNodeInfo:
     allocated_gpus: int
     stranded_gpus: int        # free GPUs that cannot fit any known model
     min_model_gpus_needed: int  # smallest GPU footprint seen in the cluster
-    capacity_type: str = "on-demand"  # "spot" | "on-demand", from node labels
+    # "spot" | "on-demand" from node labels; None when the labels don't say.
+    capacity_type: Optional[str] = None
 
 
 @dataclass
@@ -117,29 +119,49 @@ class WorkloadPlacement:
 
     node_count: int
     node_gpu_count: Optional[int]  # None if no pod's node could be resolved
-    # "spot" if any of the deployment's pods runs on a spot node, else
-    # "on-demand". None if none of its nodes could be looked up.
+    # "spot" if any of the deployment's pods runs on a spot node,
+    # "on-demand" if all of them run on nodes known to be on-demand, else
+    # None (a node couldn't be looked up or its labels don't say).
     capacity_type: Optional[str] = None
 
 
-# Node labels that mark spot/preemptible capacity, per provider. Label
-# values are compared case-insensitively (EKS uses "SPOT").
-_SPOT_NODE_LABELS: dict[str, str] = {
-    "cloud.google.com/gke-spot": "true",
-    "cloud.google.com/gke-preemptible": "true",
-    "eks.amazonaws.com/capacityType": "spot",
-    "karpenter.sh/capacity-type": "spot",
-    "kubernetes.azure.com/scalesetpriority": "spot",
+# Capacity labels and the values that mean spot / on-demand. Values are
+# compared case-insensitively (EKS uses "SPOT" / "ON_DEMAND").
+_CAPACITY_LABELS: dict[str, tuple[set[str], set[str]]] = {
+    # label: (spot values, on-demand values)
+    "cloud.google.com/gke-spot": ({"true"}, set()),
+    "cloud.google.com/gke-preemptible": ({"true"}, set()),
+    "eks.amazonaws.com/capacityType": ({"spot"}, {"on_demand"}),
+    "karpenter.sh/capacity-type": ({"spot"}, {"on-demand"}),
+    "kubernetes.azure.com/scalesetpriority": ({"spot"}, set()),
+    "node.kubernetes.io/lifecycle": ({"spot"}, {"normal", "on-demand"}),  # kops / eksctl
+    "spotinst.io/node-lifecycle": ({"spot"}, {"od"}),  # Spot Ocean
 }
 
+# Labels every node of a managed node pool carries. Those providers always
+# add their spot label to spot nodes, so a pool node without one is on-demand.
+_MANAGED_POOL_LABELS = (
+    "cloud.google.com/gke-nodepool",  # GKE
+    "kubernetes.azure.com/agentpool",  # AKS
+)
 
-def capacity_type_from_labels(labels: Optional[dict[str, str]]) -> str:
-    """"spot" if the node's labels mark it as spot/preemptible on GKE, EKS,
-    Karpenter or AKS, else "on-demand"."""
-    for key, spot_value in _SPOT_NODE_LABELS.items():
-        if str((labels or {}).get(key, "")).lower() == spot_value:
+
+def capacity_type_from_labels(labels: Optional[dict[str, str]]) -> Optional[str]:
+    """"spot" or "on-demand" from the node's labels, or None when they don't
+    say. "on-demand" needs positive evidence: a capacity label with an
+    on-demand value, or a GKE/AKS pool node with no spot label. An unknown
+    node is left unset rather than reported as on-demand."""
+    labels = labels or {}
+    on_demand = False
+    for key, (spot_values, on_demand_values) in _CAPACITY_LABELS.items():
+        value = str(labels.get(key, "")).lower()
+        if value in spot_values:
             return "spot"
-    return "on-demand"
+        if value in on_demand_values:
+            on_demand = True
+    if on_demand or any(key in labels for key in _MANAGED_POOL_LABELS):
+        return "on-demand"
+    return None
 
 
 def _uses_gpu_without_request(pod) -> bool:
@@ -908,7 +930,7 @@ class ScanOrchestrator:
             nodes = []
 
         node_gpu_totals: dict[str, int] = {}
-        node_capacity_types: dict[str, str] = {}
+        node_capacity_types: dict[str, Optional[str]] = {}
         for node in nodes:
             if node.metadata and node.metadata.name:
                 node_capacity_types[node.metadata.name] = capacity_type_from_labels(
@@ -939,12 +961,13 @@ class ScanOrchestrator:
 
             # Any replica on spot makes the workload preemptible, and its
             # on-demand price only an upper bound, so one spot node is enough.
-            capacity_types = {
-                node_capacity_types[n] for n in node_names if n in node_capacity_types
-            }
+            # On-demand only if every node is known to be on-demand.
+            capacity_types = {node_capacity_types.get(n) for n in node_names}
             capacity_type = None
-            if capacity_types:
-                capacity_type = "spot" if "spot" in capacity_types else "on-demand"
+            if "spot" in capacity_types:
+                capacity_type = "spot"
+            elif capacity_types == {"on-demand"}:
+                capacity_type = "on-demand"
 
             placements[f"{deployment.namespace}/{deployment.name}"] = WorkloadPlacement(
                 node_count=len(set(node_names)),

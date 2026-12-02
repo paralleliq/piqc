@@ -185,13 +185,15 @@ class PIQCGenerator:
                 data_confidence=Confidence.HIGH,
                 observed_at=self._timestamp,
             ),
-            "hardware.capacityType": FactValue(
+        }
+        # Left out when the node's labels don't say spot or on-demand.
+        if node.capacity_type is not None:
+            facts["hardware.capacityType"] = FactValue(
                 value=node.capacity_type,
                 source=Source(type=SourceType.K8S_API, method="node_labels"),
                 data_confidence=Confidence.HIGH,
                 observed_at=self._timestamp,
-            ),
-        }
+            )
 
         return WorkloadObject(
             workload_id=workload_id,
