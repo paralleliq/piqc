@@ -785,7 +785,8 @@ class TableGenerator:
         if gpu_type in _GPU_TIER:
             return _GPU_TIER[gpu_type]
         gpu_upper = gpu_type.upper()
-        for key, tier in _GPU_TIER.items():
+        # Longest keys first, so "A10" doesn't match inside "A100" or "L4" inside "L40S".
+        for key, tier in sorted(_GPU_TIER.items(), key=lambda kv: len(kv[0]), reverse=True):
             if key.upper() in gpu_upper:
                 return tier
         return _DEFAULT_GPU_TIER
