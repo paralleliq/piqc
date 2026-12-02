@@ -671,12 +671,12 @@ class VLLMAPIClient:
 
         # Cache metrics
         # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first.
-        # vLLM reports a 0-1 fraction; store a 0-100 percent, which is what we emit.
+        # vLLM reports 0-1 fractions; store 0-100 percents, which is what we emit.
         metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
             'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
             'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc')) * 100
         metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
-            'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
+            'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc')) * 100
         metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
             'vllm:cpu_prefix_cache_hit_rate', 'vllm_cpu_prefix_cache_hit_rate'))
         # Counters are exposed with a _total suffix; the parser keeps names as-is
