@@ -398,9 +398,10 @@ class DCGMRuntimeState(BaseModel):
     compute-bound vs. memory-bandwidth-bound utilization split (nvidia-smi's
     own utilization.gpu can't distinguish them). Framework-agnostic, unlike
     VLLMRuntimeState -- applies to any GPU workload, not just vLLM.
-    Node/cluster-scoped: DCGM Exporter isn't tied to one workload's pod, so
-    these are an average across whichever GPUs the discovered exporter
-    reports on, not this specific workload's own GPU in isolation.
+    Workload-scoped: an average over the GPUs assigned to this workload's
+    pods, read from the exporters on the nodes those pods run on and
+    matched by the pod/namespace labels DCGM Exporter adds in Kubernetes
+    mode.
     """
 
     model_config = ConfigDict(populate_by_name=True)
