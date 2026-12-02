@@ -15,7 +15,7 @@ from typing import Optional
 from piqc import __version__
 from piqc.collectors.config_collector import ConfigCollector
 from piqc.collectors.cpu_collector import CPUCollector
-from piqc.collectors.dcgm_collector import DCGMCollector, DCGMProfilingMetrics, discover_dcgm_exporter
+from piqc.collectors.dcgm_collector import DCGMCollector, discover_dcgm_exporter
 from piqc.collectors.gpu_collector import GPUCollector, GPUMetrics
 from piqc.collectors.vllm_api_client import (
     KubectlExecVLLMClient,
@@ -241,27 +241,22 @@ class ScanOrchestrator:
 
         self.vllm_parser = VLLMParser()
 
-        # DCGM Exporter is node/cluster-scoped, not per-deployment -- discover
-        # and scrape it at most once per scan() call and reuse the result for
-        # every deployment, rather than re-discovering per pod. None means
-        # "not attempted yet"; _get_dcgm_metrics() below sets this on first
-        # use each scan.
-        self._dcgm_metrics: Optional[DCGMProfilingMetrics] = None
+        # DCGM Exporter runs one pod per GPU node, not per deployment --
+        # discover and scrape every exporter pod at most once per scan()
+        # call, then pick each deployment's own GPUs out of the cached text
+        # by pod label. None means "not attempted yet"; _get_dcgm_scrapes()
+        # below sets this on first use each scan.
+        self._dcgm_scrapes: Optional[list[str]] = None
 
-    def _get_dcgm_metrics(self) -> DCGMProfilingMetrics:
-        """Discover and scrape DCGM Exporter at most once per scan() call,
-        caching the result (including a negative result -- "not found" is
-        cached too, so a missing exporter doesn't trigger a fresh service
-        listing for every single deployment in the scan)."""
-        if self._dcgm_metrics is not None:
-            return self._dcgm_metrics
-
-        base_url = discover_dcgm_exporter(self.k8s_client)
-        if base_url is None:
-            self._dcgm_metrics = DCGMProfilingMetrics(available=False)
-        else:
-            self._dcgm_metrics = self.dcgm_collector.collect(base_url)
-        return self._dcgm_metrics
+    def _get_dcgm_scrapes(self) -> list[str]:
+        """Discover and scrape every DCGM Exporter pod at most once per
+        scan() call, caching the raw /metrics texts (including an empty
+        result -- "not found" is cached too, so a missing exporter doesn't
+        trigger a fresh service listing for every single deployment)."""
+        if self._dcgm_scrapes is None:
+            texts = (self.dcgm_collector.scrape(url) for url in discover_dcgm_exporter(self.k8s_client))
+            self._dcgm_scrapes = [text for text in texts if text]
+        return self._dcgm_scrapes
 
     def scan(
         self,
@@ -278,7 +273,7 @@ class ScanOrchestrator:
         """
         start_time = time.time()
         result = ScanResult()
-        self._dcgm_metrics = None  # re-discover fresh for this scan() call
+        self._dcgm_scrapes = None  # re-discover fresh for this scan() call
 
         # Get namespaces to scan
         if namespaces:
@@ -678,11 +673,13 @@ class ScanOrchestrator:
 
         # DCGM profiling metrics -- framework-agnostic (unlike the vLLM
         # block above), attempted for any GPU workload when runtime
-        # collection is enabled. Discovered/scraped at most once per
-        # scan() call via _get_dcgm_metrics()'s cache; here we just attach
-        # whatever it found (or didn't) to this deployment's runtime_state.
+        # collection is enabled. Scraped at most once per scan() call via
+        # _get_dcgm_scrapes()'s cache; here we keep only the samples for
+        # this deployment's own pods.
         if self.enable_runtime_collection:
-            dcgm_metrics = self._get_dcgm_metrics()
+            dcgm_metrics = self.dcgm_collector.collect(
+                self._get_dcgm_scrapes(), deployment.namespace, deployment.pod_names
+            )
             if dcgm_metrics.available:
                 dcgm_state = DCGMRuntimeState(
                     available=True,
