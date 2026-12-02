@@ -182,6 +182,33 @@ class TestVLLMCollector:
         assert config.enable_chunked_prefill is False
         assert config.enforce_eager is False
 
+    def test_chunked_prefill_unset_is_none(self) -> None:
+        """No chunked-prefill flag means unknown, not False: vLLM's default
+        changed between versions (on by default in V1)."""
+        collector = VLLMCollector()
+
+        config = collector.collect({}, ["serve", "Qwen/Qwen2.5-0.5B-Instruct", "--max-model-len", "4096"])
+
+        assert config.enable_chunked_prefill is None
+
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            (["--enable-chunked-prefill"], True),
+            (["--enable-chunked-prefill=true"], True),
+            (["--enable-chunked-prefill", "True"], True),
+            (["--enable-chunked-prefill=false"], False),
+            (["--enable-chunked-prefill", "False"], False),
+            (["--no-enable-chunked-prefill"], False),
+        ],
+    )
+    def test_chunked_prefill_explicit_forms(self, args: list[str], expected: bool) -> None:
+        collector = VLLMCollector()
+
+        config = collector.collect({}, ["--model", "test-model", *args])
+
+        assert config.enable_chunked_prefill is expected
+
     def test_parse_kv_transfer_config_producer(self) -> None:
         """--kv-transfer-config is a JSON blob; kv_role/kv_connector are
         parsed out of it, not copied as a scalar."""
@@ -373,6 +400,15 @@ class TestVLLMParser:
         assert config.kv_role == "kv_both"
         assert config.kv_connector == "PyNcclConnector"
         assert config.lmcache_enabled is True
+
+    def test_parse_inference_config_chunked_prefill_unset(self) -> None:
+        """An unset flag stays None through to InferenceConfig, so the
+        generator leaves vllm.enableChunkedPrefill out."""
+        parser = VLLMParser()
+
+        config = parser.parse_inference_config(VLLMConfig())
+
+        assert config.enable_chunked_prefill is None
 
     def test_normalize_precision(self) -> None:
         """Test precision normalization."""

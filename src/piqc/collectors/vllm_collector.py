@@ -52,7 +52,9 @@ class VLLMConfig:
     # Engine Settings
     enforce_eager: bool = False
     kv_cache_dtype: Optional[str] = None
-    enable_chunked_prefill: bool = False
+    # None means no flag set it. vLLM's default changed between versions
+    # (off in V0, on in V1), so "not set" must not be reported as False.
+    enable_chunked_prefill: Optional[bool] = None
 
     # Disaggregated-serving / KV-transfer settings. kv_transfer_config_raw is
     # the raw --kv-transfer-config JSON string (vLLM's own flag for wiring up
