@@ -64,6 +64,7 @@ class UnallocatedNodeInfo:
     total_gpus: int      # total GPU capacity on the node
     allocated_gpus: int  # GPUs claimed by running pods
     unallocated_gpus: int
+    capacity_type: str = "on-demand"  # "spot" | "on-demand", from node labels
 
 
 @dataclass
@@ -101,6 +102,7 @@ class FragmentedNodeInfo:
     allocated_gpus: int
     stranded_gpus: int        # free GPUs that cannot fit any known model
     min_model_gpus_needed: int  # smallest GPU footprint seen in the cluster
+    capacity_type: str = "on-demand"  # "spot" | "on-demand", from node labels
 
 
 @dataclass
@@ -115,6 +117,29 @@ class WorkloadPlacement:
 
     node_count: int
     node_gpu_count: Optional[int]  # None if no pod's node could be resolved
+    # "spot" if any of the deployment's pods runs on a spot node, else
+    # "on-demand". None if none of its nodes could be looked up.
+    capacity_type: Optional[str] = None
+
+
+# Node labels that mark spot/preemptible capacity, per provider. Label
+# values are compared case-insensitively (EKS uses "SPOT").
+_SPOT_NODE_LABELS: dict[str, str] = {
+    "cloud.google.com/gke-spot": "true",
+    "cloud.google.com/gke-preemptible": "true",
+    "eks.amazonaws.com/capacityType": "spot",
+    "karpenter.sh/capacity-type": "spot",
+    "kubernetes.azure.com/scalesetpriority": "spot",
+}
+
+
+def capacity_type_from_labels(labels: Optional[dict[str, str]]) -> str:
+    """"spot" if the node's labels mark it as spot/preemptible on GKE, EKS,
+    Karpenter or AKS, else "on-demand"."""
+    for key, spot_value in _SPOT_NODE_LABELS.items():
+        if str((labels or {}).get(key, "")).lower() == spot_value:
+            return "spot"
+    return "on-demand"
 
 
 def _uses_gpu_without_request(pod) -> bool:
@@ -883,7 +908,12 @@ class ScanOrchestrator:
             nodes = []
 
         node_gpu_totals: dict[str, int] = {}
+        node_capacity_types: dict[str, str] = {}
         for node in nodes:
+            if node.metadata and node.metadata.name:
+                node_capacity_types[node.metadata.name] = capacity_type_from_labels(
+                    node.metadata.labels
+                )
             if not node.status or not node.status.allocatable:
                 continue
             total_gpus = int(node.status.allocatable.get("nvidia.com/gpu", "0"))
@@ -907,9 +937,19 @@ class ScanOrchestrator:
             # on rather than an arbitrary one).
             most_common_node = Counter(node_names).most_common(1)[0][0]
 
+            # Any replica on spot makes the workload preemptible, and its
+            # on-demand price only an upper bound, so one spot node is enough.
+            capacity_types = {
+                node_capacity_types[n] for n in node_names if n in node_capacity_types
+            }
+            capacity_type = None
+            if capacity_types:
+                capacity_type = "spot" if "spot" in capacity_types else "on-demand"
+
             placements[f"{deployment.namespace}/{deployment.name}"] = WorkloadPlacement(
                 node_count=len(set(node_names)),
                 node_gpu_count=node_gpu_totals.get(most_common_node),
+                capacity_type=capacity_type,
             )
 
         return placements
@@ -991,6 +1031,7 @@ class ScanOrchestrator:
                         total_gpus=total_gpus,
                         allocated_gpus=allocated,
                         unallocated_gpus=free,
+                        capacity_type=capacity_type_from_labels(labels),
                     )
                 )
 
@@ -1071,6 +1112,7 @@ class ScanOrchestrator:
                         allocated_gpus=node.allocated_gpus,
                         stranded_gpus=node.unallocated_gpus,
                         min_model_gpus_needed=min_model_gpus,
+                        capacity_type=node.capacity_type,
                     )
                 )
                 logger.debug(
