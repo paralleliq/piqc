@@ -27,9 +27,12 @@ def _fake_service(name: str, selector: dict | None = None, namespace: str = "gpu
     return svc
 
 
-def _fake_pod(pod_ip: str | None, port_name: str | None = "metrics", port: int = 9400) -> Mock:
+def _fake_pod(
+    pod_ip: str | None, node: str | None = "node-a", port_name: str | None = "metrics", port: int = 9400
+) -> Mock:
     pod = MagicMock()
     pod.status.pod_ip = pod_ip
+    pod.spec.node_name = node
     container_port = MagicMock()
     container_port.name = port_name
     container_port.container_port = port
@@ -44,11 +47,11 @@ class TestDiscoverDCGMExporter:
         """Scraping the ClusterIP lands on one random node's exporter (#58)."""
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("nvidia-dcgm-exporter")]
-        k8s_client.list_pods.return_value = [_fake_pod("10.0.1.5"), _fake_pod("10.0.2.7")]
+        k8s_client.list_pods.return_value = [_fake_pod("10.0.1.5", "node-a"), _fake_pod("10.0.2.7", "node-b")]
 
         urls = discover_dcgm_exporter(k8s_client)
 
-        assert urls == ["http://10.0.1.5:9400", "http://10.0.2.7:9400"]
+        assert urls == {"node-a": "http://10.0.1.5:9400", "node-b": "http://10.0.2.7:9400"}
         k8s_client.list_pods.assert_called_once_with(
             "gpu-operator", label_selector="app=nvidia-dcgm-exporter"
         )
@@ -58,21 +61,25 @@ class TestDiscoverDCGMExporter:
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter")]
         k8s_client.list_pods.return_value = [_fake_pod("10.0.1.5", port=9500)]
 
-        assert discover_dcgm_exporter(k8s_client) == ["http://10.0.1.5:9500"]
+        assert discover_dcgm_exporter(k8s_client) == {"node-a": "http://10.0.1.5:9500"}
 
     def test_falls_back_to_default_port_without_named_metrics_port(self) -> None:
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter")]
         k8s_client.list_pods.return_value = [_fake_pod("10.0.1.5", port_name="grpc", port=50051)]
 
-        assert discover_dcgm_exporter(k8s_client) == ["http://10.0.1.5:9400"]
+        assert discover_dcgm_exporter(k8s_client) == {"node-a": "http://10.0.1.5:9400"}
 
-    def test_skips_pods_without_ip(self) -> None:
+    def test_skips_pods_without_ip_or_node(self) -> None:
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter")]
-        k8s_client.list_pods.return_value = [_fake_pod(None), _fake_pod("10.0.1.5")]
+        k8s_client.list_pods.return_value = [
+            _fake_pod(None, "node-b"),
+            _fake_pod("10.0.3.1", None),
+            _fake_pod("10.0.1.5", "node-a"),
+        ]
 
-        assert discover_dcgm_exporter(k8s_client) == ["http://10.0.1.5:9400"]
+        assert discover_dcgm_exporter(k8s_client) == {"node-a": "http://10.0.1.5:9400"}
 
     def test_ignores_unrelated_services(self) -> None:
         k8s_client = Mock()
@@ -81,13 +88,13 @@ class TestDiscoverDCGMExporter:
             _fake_service("some-other-service"),
         ]
 
-        assert discover_dcgm_exporter(k8s_client) == []
+        assert discover_dcgm_exporter(k8s_client) == {}
 
     def test_service_without_selector_is_skipped(self) -> None:
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter", selector={})]
 
-        assert discover_dcgm_exporter(k8s_client) == []
+        assert discover_dcgm_exporter(k8s_client) == {}
 
     def test_service_listing_failure_returns_empty(self) -> None:
         """A failed service listing must never raise -- treated the same
@@ -95,14 +102,14 @@ class TestDiscoverDCGMExporter:
         k8s_client = Mock()
         k8s_client.list_all_services.side_effect = Exception("connection refused")
 
-        assert discover_dcgm_exporter(k8s_client) == []
+        assert discover_dcgm_exporter(k8s_client) == {}
 
     def test_pod_listing_failure_returns_empty(self) -> None:
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter")]
         k8s_client.list_pods.side_effect = Exception("forbidden")
 
-        assert discover_dcgm_exporter(k8s_client) == []
+        assert discover_dcgm_exporter(k8s_client) == {}
 
 
 NODE_A = """
@@ -178,7 +185,8 @@ class TestDCGMCollector:
         mock_get.return_value.raise_for_status = Mock()
 
         assert DCGMCollector().scrape("http://10.0.1.5:9400") == NODE_A
-        mock_get.assert_called_once_with("http://10.0.1.5:9400/metrics", timeout=5)
+        # Short connect timeout: pod IPs are unroutable from outside the cluster.
+        mock_get.assert_called_once_with("http://10.0.1.5:9400/metrics", timeout=(3, 5))
 
     @patch("requests.get")
     def test_scrape_unreachable_endpoint(self, mock_get: Mock) -> None:
@@ -197,21 +205,88 @@ class TestDCGMCollector:
         assert DCGMCollector().scrape("http://10.0.1.5:9400") is None
 
 
+def _running_pod(namespace: str, name: str, node: str) -> Mock:
+    pod = MagicMock()
+    pod.metadata.namespace = namespace
+    pod.metadata.name = name
+    pod.spec.node_name = node
+    return pod
+
+
+def _orchestrator_with_exporters():
+    from piqc.core.orchestrator import ScanOrchestrator
+
+    k8s_client = MagicMock()
+    k8s_client.list_all_pods.return_value = [
+        _running_pod("inference", "vllm-abc", "node-a"),
+        _running_pod("inference", "other-xyz", "node-b"),
+    ]
+    orch = ScanOrchestrator(k8s_client=k8s_client)
+    orch.dcgm_collector = MagicMock()
+    orch.dcgm_collector.scrape.side_effect = lambda url: {"http://a:9400": NODE_A, "http://b:9400": NODE_B}.get(url)
+    exporters = {"node-a": "http://a:9400", "node-b": "http://b:9400", "node-c": "http://c:9400"}
+    return orch, exporters
+
+
+def _deployment(pod_names: list[str]) -> Mock:
+    deployment = MagicMock()
+    deployment.namespace = "inference"
+    deployment.pod_names = pod_names
+    return deployment
+
+
 class TestOrchestratorDCGMScrapes:
-    """Every exporter pod is scraped once per scan, then reused."""
+    """Only exporters on a workload's own nodes are scraped, each once per scan."""
 
-    def test_scrapes_each_exporter_once_and_caches(self) -> None:
-        from piqc.core.orchestrator import ScanOrchestrator
+    def test_scrapes_only_the_workloads_node(self) -> None:
+        orch, exporters = _orchestrator_with_exporters()
+        with patch("piqc.core.orchestrator.discover_dcgm_exporter", return_value=exporters):
+            texts = orch._get_dcgm_scrapes(_deployment(["vllm-abc"]))
 
-        orch = ScanOrchestrator(k8s_client=MagicMock())
-        orch.dcgm_collector = MagicMock()
-        orch.dcgm_collector.scrape.side_effect = [NODE_A, None]
-        with patch(
-            "piqc.core.orchestrator.discover_dcgm_exporter",
-            return_value=["http://10.0.1.5:9400", "http://10.0.2.7:9400"],
-        ) as discover:
-            assert orch._get_dcgm_scrapes() == [NODE_A]
-            assert orch._get_dcgm_scrapes() == [NODE_A]
+        assert texts == [NODE_A]
+        orch.dcgm_collector.scrape.assert_called_once_with("http://a:9400")
+
+    def test_each_exporter_scraped_once_and_discovery_cached(self) -> None:
+        orch, exporters = _orchestrator_with_exporters()
+        with patch("piqc.core.orchestrator.discover_dcgm_exporter", return_value=exporters) as discover:
+            orch._get_dcgm_scrapes(_deployment(["vllm-abc"]))
+            orch._get_dcgm_scrapes(_deployment(["vllm-abc", "other-xyz"]))
+            orch._get_dcgm_scrapes(_deployment(["other-xyz"]))
 
         discover.assert_called_once()
-        assert orch.dcgm_collector.scrape.call_count == 2
+        orch.k8s_client.list_all_pods.assert_called_once()
+        assert sorted(c.args[0] for c in orch.dcgm_collector.scrape.call_args_list) == [
+            "http://a:9400",
+            "http://b:9400",
+        ]
+
+    def test_unknown_pod_scrapes_nothing(self) -> None:
+        orch, exporters = _orchestrator_with_exporters()
+        with patch("piqc.core.orchestrator.discover_dcgm_exporter", return_value=exporters):
+            assert orch._get_dcgm_scrapes(_deployment(["not-running"])) == []
+
+        orch.dcgm_collector.scrape.assert_not_called()
+
+    def test_concurrent_deployments_scrape_once(self) -> None:
+        import threading
+        import time
+
+        orch, exporters = _orchestrator_with_exporters()
+
+        def slow_scrape(url: str) -> str:
+            time.sleep(0.05)
+            return NODE_A
+
+        orch.dcgm_collector.scrape.side_effect = slow_scrape
+        with patch("piqc.core.orchestrator.discover_dcgm_exporter", return_value=exporters) as discover:
+            threads = [
+                threading.Thread(target=orch._get_dcgm_scrapes, args=(_deployment(["vllm-abc"]),))
+                for _ in range(8)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        discover.assert_called_once()
+        orch.dcgm_collector.scrape.assert_called_once_with("http://a:9400")

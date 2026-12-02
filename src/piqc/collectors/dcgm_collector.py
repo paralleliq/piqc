@@ -37,6 +37,10 @@ logger = get_logger(__name__)
 _DCGM_SERVICE_NAME_HINTS = ("dcgm-exporter", "nvidia-dcgm-exporter", "dcgm")
 _DCGM_DEFAULT_PORT = 9400
 
+# Pod IPs aren't routable from outside the cluster (e.g. a laptop scan), so
+# fail fast on connect instead of waiting the full read timeout per node.
+_SCRAPE_CONNECT_TIMEOUT_SECONDS = 3
+
 # DCGM profiling field names -- ratios in [0, 1] in the exporter's own
 # output, converted to percentages here to match this codebase's other
 # *Pct fact conventions (obs.gpu.utilAvgPct, etc.).
@@ -67,19 +71,19 @@ class DCGMProfilingMetrics:
     sm_active_pct: Optional[float] = None
 
 
-def discover_dcgm_exporter(k8s_client: Any) -> list[str]:
+def discover_dcgm_exporter(k8s_client: Any) -> dict[str, str]:
     """Find a DCGM Exporter Service by name convention and return the
-    scrape base URL of every exporter pod behind it (e.g.
-    ["http://10.0.1.5:9400", ...]), one per GPU node. Not the Service's
-    ClusterIP: kube-proxy would send each scrape to one random node's
-    exporter. Empty if none is found. Never raises -- a failed listing is
-    treated the same as "not found."
+    scrape base URL of each exporter pod behind it, keyed by the node it
+    runs on (e.g. {"gpu-node-1": "http://10.0.1.5:9400"}). Not the
+    Service's ClusterIP: kube-proxy would send each scrape to one random
+    node's exporter. Empty if none is found. Never raises -- a failed
+    listing is treated the same as "not found."
     """
     try:
         services = k8s_client.list_all_services()
     except Exception as e:
         logger.debug(f"Failed to list services for DCGM discovery: {e}")
-        return []
+        return {}
 
     for svc in services:
         name = (svc.metadata.name or "").lower() if svc.metadata else ""
@@ -96,21 +100,22 @@ def discover_dcgm_exporter(k8s_client: Any) -> list[str]:
             logger.debug(f"Failed to list DCGM Exporter pods: {e}")
             continue
 
-        urls: list[str] = []
+        urls: dict[str, str] = {}
         for pod in pods:
             pod_ip = pod.status.pod_ip if pod.status else None
-            if not pod_ip:
+            node_name = pod.spec.node_name if pod.spec else None
+            if not pod_ip or not node_name:
                 continue
             port = _DCGM_DEFAULT_PORT
             for container in (pod.spec.containers or []) if pod.spec else []:
                 for p in container.ports or []:
                     if p.name and "metrics" in p.name.lower():
                         port = p.container_port
-            urls.append(f"http://{pod_ip}:{port}")
+            urls[node_name] = f"http://{pod_ip}:{port}"
         if urls:
             return urls
 
-    return []
+    return {}
 
 
 class DCGMCollector:
@@ -125,7 +130,10 @@ class DCGMCollector:
         """Fetch one exporter pod's raw /metrics text, or None if it is
         unreachable or returns an error."""
         try:
-            response = requests.get(f"{base_url}/metrics", timeout=self.timeout)
+            response = requests.get(
+                f"{base_url}/metrics",
+                timeout=(_SCRAPE_CONNECT_TIMEOUT_SECONDS, self.timeout),
+            )
             response.raise_for_status()
         except Exception as e:
             logger.debug(f"DCGM Exporter unreachable at {base_url}: {e}")
