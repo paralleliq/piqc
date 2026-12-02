@@ -201,14 +201,17 @@ class PrometheusMetricsParser:
         for hist_name, hist_data in histograms.items():
             buckets = sorted(hist_data['buckets'], key=lambda x: x[0])
             if buckets:
-                percentiles = self._calculate_percentiles(buckets)
-                metrics[f'{hist_name}_percentiles'] = percentiles
                 # Raw cumulative counts per bucket edge (summed across label
                 # sets), so two scrapes can be diffed into a recent window.
                 summed: dict[float, float] = {}
                 for le, count in buckets:
                     summed[le] = summed.get(le, 0.0) + count
                 metrics[f'{hist_name}_buckets'] = summed
+                # Percentiles from the summed counts: with several series
+                # (data-parallel engines) the raw list repeats each edge.
+                metrics[f'{hist_name}_percentiles'] = self._calculate_percentiles(
+                    sorted(summed.items())
+                )
 
         return metrics
 
@@ -284,6 +287,79 @@ def _scrape_twice(
     return first, second, time.monotonic() - t0, second_raw
 
 
+def port_from_args(args: list[str]) -> Optional[int]:
+    """Return the vLLM server's --port from container args, or None.
+
+    Only flags after `serve` / `...api_server` count, up to the next shell
+    separator, so `sh -c "ray start --port=6379 && vllm serve m"` isn't
+    read as 6379. Plain args with neither marker (image entrypoint is
+    `vllm serve`) are scanned from the start.
+    """
+    # Split on whitespace too, so `sh -c "vllm serve ... --port 9000"` works
+    tokens = [tok for arg in args for tok in arg.split()]
+    start = next(
+        (i + 1 for i, tok in enumerate(tokens) if tok == "serve" or tok.endswith("api_server")),
+        None,
+    )
+    if start is None:
+        if any(len(arg.split()) > 1 for arg in args):
+            return None
+        start = 0
+    tokens = tokens[start:]
+    for i, tok in enumerate(tokens):
+        if tok in ("&&", "||", ";", "|") or tok.endswith(";"):
+            break
+        if tok.startswith("--port="):
+            value = tok.split("=", 1)[1]
+        elif tok == "--port" and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        else:
+            continue
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _exec_health_ok(
+    k8s_client: Any,
+    namespace: str,
+    pod_name: str,
+    port: int,
+    timeout: int,
+    container: Optional[str] = None,
+) -> bool:
+    """GET /health inside the pod via kubectl exec, True only on HTTP 200.
+
+    exec_in_pod doesn't return the exit code, so a refused connection or a
+    503 just looks like empty stdout. Print the status code and check it.
+    """
+    url = f"http://localhost:{port}/health"
+    python_cmd = (
+        "import urllib.request; "
+        f'print(urllib.request.urlopen("{url}", timeout={timeout}).status)'
+    )
+    commands = [
+        ["python3", "-c", python_cmd],
+        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", str(timeout), url],
+    ]
+    for command in commands:
+        try:
+            stdout, _ = k8s_client.exec_in_pod(
+                pod_name=pod_name,
+                namespace=namespace,
+                command=command,
+                container=container,
+            )
+        except Exception as e:
+            logger.debug(f"kubectl exec {command[0]} health check failed on port {port}: {e}")
+            continue
+        if (stdout or "").strip() == "200":
+            return True
+    return False
+
+
 class KubectlExecVLLMClient:
     """
     vLLM API client that uses kubectl exec for remote access.
@@ -302,6 +378,7 @@ class KubectlExecVLLMClient:
         port: int = 8000,
         timeout: int = DEFAULT_TIMEOUT,
         scrape_interval: float = SCRAPE_INTERVAL_SECONDS,
+        container: Optional[str] = None,
     ) -> None:
         """
         Initialize kubectl exec-based vLLM client.
@@ -312,10 +389,12 @@ class KubectlExecVLLMClient:
             pod_name: Pod name.
             port: vLLM API port.
             timeout: Request timeout.
+            container: Container to exec into (needed on multi-container pods).
         """
         self.k8s_client = k8s_client
         self.namespace = namespace
         self.pod_name = pod_name
+        self.container = container
         self.port = port
         self.timeout = timeout
         self.scrape_interval = scrape_interval
@@ -341,6 +420,7 @@ class KubectlExecVLLMClient:
                 pod_name=self.pod_name,
                 namespace=self.namespace,
                 command=["python3", "-c", python_cmd],
+                container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
                 return stdout
@@ -353,6 +433,7 @@ class KubectlExecVLLMClient:
                 pod_name=self.pod_name,
                 namespace=self.namespace,
                 command=["curl", "-s", "-m", str(self.timeout), url],
+                container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
                 return stdout
@@ -363,12 +444,10 @@ class KubectlExecVLLMClient:
     
     def get_health(self) -> bool:
         """Check vLLM server health via kubectl exec."""
-        result = self._exec_curl("/health")
-        # Empty response is valid for /health (HTTP 200 with no body)
-        # Just check that curl didn't fail (result is not None) and no error in output
-        if result is None:
-            return False
-        return "error" not in result.lower() and "failed" not in result.lower()
+        return _exec_health_ok(
+            self.k8s_client, self.namespace, self.pod_name, self.port, self.timeout,
+            container=self.container,
+        )
     
     def get_models(self) -> list[dict[str, Any]]:
         """Get list of loaded models via kubectl exec."""
@@ -577,6 +656,18 @@ class VLLMAPIClient:
         except (TypeError, ValueError):
             return default
 
+    @classmethod
+    def _mean(cls, value: Any, default: float = 0.0) -> float:
+        """Like _scalar, but averages a labeled dict instead of summing it.
+
+        For gauges that are a fraction per series (KV cache usage, hit
+        rate): with data-parallel engines (engine="0", "1", ...) summing
+        them gives values over 100%.
+        """
+        if isinstance(value, dict):
+            return sum(value.values()) / len(value) if value else default
+        return cls._scalar(value, default)
+
     def _get(self, parsed: dict[str, Any], *keys: str) -> Any:
         """Return first non-None value from parsed dict for given keys."""
         for key in keys:
@@ -670,13 +761,14 @@ class VLLMAPIClient:
             'vllm:request_success_total', 'vllm_request_success_total')))
 
         # Cache metrics
-        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first
-        metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
+        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first.
+        # vLLM reports 0-1 fractions; store 0-100 percents, which is what we emit.
+        metrics.cache.gpu_cache_usage_percent = self._mean(self._get(parsed,
             'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
-            'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc'))
-        metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
-            'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
-        metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
+            'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc')) * 100
+        metrics.cache.cpu_cache_usage_percent = self._mean(self._get(parsed,
+            'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc')) * 100
+        metrics.cache.prefix_cache_hit_rate = self._mean(self._get(parsed,
             'vllm:cpu_prefix_cache_hit_rate', 'vllm_cpu_prefix_cache_hit_rate'))
         # Counters are exposed with a _total suffix; the parser keeps names as-is
         metrics.cache.prefix_cache_queries = int(s(self._get(parsed,
@@ -760,6 +852,8 @@ def discover_vllm_service(
     k8s_client: Any,
     namespace: str,
     pod_name: str,
+    container_args: Optional[list[str]] = None,
+    container: Optional[str] = None,
 ) -> Optional[tuple[str, Optional[int]]]:
     """
     Discover vLLM service endpoint for a pod.
@@ -772,6 +866,9 @@ def discover_vllm_service(
         k8s_client: Kubernetes client instance.
         namespace: Pod namespace.
         pod_name: Pod name to find service for.
+        container_args: vLLM container command/args. A --port there is
+            tried before the common ports.
+        container: Container to exec into (needed on multi-container pods).
 
     Returns:
         Tuple of (access_method, port) where:
@@ -779,8 +876,10 @@ def discover_vllm_service(
         - port: Port number if using kubectl-exec, None for direct HTTP
         Returns None if no accessible endpoint found.
     """
-    # Common vLLM ports to try
-    common_ports = [8000, 8080]
+    # The --port from the container args first, then common vLLM ports
+    arg_port = port_from_args(container_args or [])
+    common_ports = [arg_port] if arg_port else []
+    common_ports += [p for p in (8000, 8080) if p != arg_port]
 
     # Try pod IP directly with common ports (works for in-cluster)
     try:
@@ -808,37 +907,9 @@ def discover_vllm_service(
     # Fallback: Use kubectl exec for remote access
     try:
         for port in common_ports:
-            url = f"http://localhost:{port}/health"
-            # Try python3 urllib first (always available in vLLM containers)
-            python_cmd = (
-                "import urllib.request; "
-                f'r = urllib.request.urlopen("{url}", timeout=3); '
-                "print(r.status)"
-            )
-            try:
-                stdout, stderr = k8s_client.exec_in_pod(
-                    pod_name=pod_name,
-                    namespace=namespace,
-                    command=["python3", "-c", python_cmd],
-                )
-                if stdout is not None and "executable file not found" not in (stderr or ""):
-                    logger.debug(f"Found vLLM API via kubectl exec (python3) on port {port}")
-                    return ("kubectl-exec", port)
-            except Exception:
-                pass
-
-            # Fall back to curl
-            try:
-                stdout, stderr = k8s_client.exec_in_pod(
-                    pod_name=pod_name,
-                    namespace=namespace,
-                    command=["curl", "-s", "-m", "3", url],
-                )
-                if stdout is not None and "error" not in stdout.lower() and "error" not in (stderr or "").lower():
-                    logger.debug(f"Found vLLM API via kubectl exec (curl) on port {port}")
-                    return ("kubectl-exec", port)
-            except Exception:
-                pass
+            if _exec_health_ok(k8s_client, namespace, pod_name, port, timeout=3, container=container):
+                logger.debug(f"Found vLLM API via kubectl exec on port {port}")
+                return ("kubectl-exec", port)
 
     except Exception as e:
         logger.debug(f"kubectl exec service discovery failed: {e}")

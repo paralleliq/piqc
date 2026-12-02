@@ -5,6 +5,7 @@ Coordinates the scanning process across namespaces, collecting
 data from all sources and generating ModelSpec output.
 """
 
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,7 +16,7 @@ from typing import Optional
 from piqc import __version__
 from piqc.collectors.config_collector import ConfigCollector
 from piqc.collectors.cpu_collector import CPUCollector
-from piqc.collectors.dcgm_collector import DCGMCollector, DCGMProfilingMetrics, discover_dcgm_exporter
+from piqc.collectors.dcgm_collector import DCGMCollector, discover_dcgm_exporter
 from piqc.collectors.gpu_collector import GPUCollector, GPUMetrics
 from piqc.collectors.vllm_api_client import (
     KubectlExecVLLMClient,
@@ -79,6 +80,9 @@ class PendingGPUPod:
     gpus_needed: int
     pending_minutes: float   # how long the pod has been waiting
     parallelism_strategy: Optional[str] = None  # "tensor" | "pipeline" | None
+    # The pod's own name. pod_name above is the owner (Deployment) name for
+    # display, which replicas share, so it can't identify the pod.
+    raw_pod_name: Optional[str] = None
 
 
 @dataclass
@@ -241,27 +245,62 @@ class ScanOrchestrator:
 
         self.vllm_parser = VLLMParser()
 
-        # DCGM Exporter is node/cluster-scoped, not per-deployment -- discover
-        # and scrape it at most once per scan() call and reuse the result for
-        # every deployment, rather than re-discovering per pod. None means
-        # "not attempted yet"; _get_dcgm_metrics() below sets this on first
-        # use each scan.
-        self._dcgm_metrics: Optional[DCGMProfilingMetrics] = None
+        # DCGM Exporter runs one pod per GPU node, not per deployment --
+        # discover the exporters once per scan() call, scrape only the ones
+        # on nodes hosting a deployment's pods (each at most once), then pick
+        # that deployment's own GPUs out of the text by pod label. Deployments
+        # may be processed in parallel threads, so the caches sit behind
+        # locks. _reset_dcgm_cache() starts each scan fresh.
+        self._dcgm_lock = threading.Lock()
+        self._reset_dcgm_cache()
 
-    def _get_dcgm_metrics(self) -> DCGMProfilingMetrics:
-        """Discover and scrape DCGM Exporter at most once per scan() call,
-        caching the result (including a negative result -- "not found" is
-        cached too, so a missing exporter doesn't trigger a fresh service
-        listing for every single deployment in the scan)."""
-        if self._dcgm_metrics is not None:
-            return self._dcgm_metrics
+    def _reset_dcgm_cache(self) -> None:
+        self._dcgm_exporters: Optional[dict[str, str]] = None  # node -> URL
+        self._dcgm_pod_nodes: dict[str, str] = {}  # "namespace/pod" -> node
+        self._dcgm_scrapes: dict[str, Optional[str]] = {}  # node -> text
+        self._dcgm_scrape_locks: dict[str, threading.Lock] = {}
 
-        base_url = discover_dcgm_exporter(self.k8s_client)
-        if base_url is None:
-            self._dcgm_metrics = DCGMProfilingMetrics(available=False)
-        else:
-            self._dcgm_metrics = self.dcgm_collector.collect(base_url)
-        return self._dcgm_metrics
+    def _get_dcgm_exporters(self) -> dict[str, str]:
+        """Discover DCGM Exporter pods (node -> URL) and where every running
+        pod is placed, once per scan() call. An empty result is cached too,
+        so a missing exporter doesn't trigger a fresh service listing for
+        every single deployment."""
+        with self._dcgm_lock:
+            if self._dcgm_exporters is None:
+                exporters = discover_dcgm_exporter(self.k8s_client)
+                if exporters:
+                    try:
+                        pods = self.k8s_client.list_all_pods(field_selector="status.phase=Running")
+                    except Exception as e:
+                        logger.debug(f"Could not list pods for DCGM node matching: {e}")
+                        pods = []
+                    for pod in pods:
+                        if pod.metadata and pod.spec and pod.spec.node_name:
+                            key = f"{pod.metadata.namespace}/{pod.metadata.name}"
+                            self._dcgm_pod_nodes[key] = pod.spec.node_name
+                self._dcgm_exporters = exporters
+            return self._dcgm_exporters
+
+    def _scrape_dcgm_node(self, node_name: str, url: str) -> Optional[str]:
+        """Scrape one node's exporter at most once per scan, even when
+        several threads ask for it at the same time."""
+        with self._dcgm_lock:
+            lock = self._dcgm_scrape_locks.setdefault(node_name, threading.Lock())
+        with lock:
+            if node_name not in self._dcgm_scrapes:
+                self._dcgm_scrapes[node_name] = self.dcgm_collector.scrape(url)
+            return self._dcgm_scrapes[node_name]
+
+    def _get_dcgm_scrapes(self, deployment: InferenceDeployment) -> list[str]:
+        """/metrics texts from the exporters on the nodes running this
+        deployment's pods."""
+        exporters = self._get_dcgm_exporters()
+        nodes = {
+            self._dcgm_pod_nodes.get(f"{deployment.namespace}/{pod_name}")
+            for pod_name in deployment.pod_names
+        }
+        texts = [self._scrape_dcgm_node(node, exporters[node]) for node in sorted(n for n in nodes if n in exporters)]
+        return [text for text in texts if text]
 
     def scan(
         self,
@@ -278,7 +317,7 @@ class ScanOrchestrator:
         """
         start_time = time.time()
         result = ScanResult()
-        self._dcgm_metrics = None  # re-discover fresh for this scan() call
+        self._reset_dcgm_cache()  # re-discover fresh for this scan() call
 
         # Get namespaces to scan
         if namespaces:
@@ -496,6 +535,7 @@ class ScanOrchestrator:
                     gpu_metrics = self.gpu_collector.collect(
                         pod_name=pod_name,
                         namespace=deployment.namespace,
+                        container=deployment.container_name,
                     )
                     if gpu_metrics:
                         has_gpu_metrics = True
@@ -530,7 +570,8 @@ class ScanOrchestrator:
                             gpu_infos.append(GPUInfo(
                                 index=i,
                                 type=gpu_type,
-                                memory_total="unknown",
+                                memory_total=None,
+                                node=node_name,
                             ))
                         has_gpu_metrics = bool(gpu_infos)
                         logger.debug(f"Inferred GPU type from node labels: {gpu_type}")
@@ -546,6 +587,7 @@ class ScanOrchestrator:
                 cpu_metrics = self.cpu_collector.collect(
                     pod_name=pod_name,
                     namespace=deployment.namespace,
+                    container=deployment.container_name,
                 )
                 if cpu_metrics:
                     has_cpu_metrics = True
@@ -573,7 +615,9 @@ class ScanOrchestrator:
                 field_selector=f"metadata.name={deployment.pod_names[0]}",
             )
             if pods:
-                container_config = self.config_collector.collect_container_config(pods[0])
+                container_config = self.config_collector.collect_container_config(
+                    pods[0], deployment.container_name
+                )
                 if container_config:
                     endpoint_infos = self.config_collector.detect_endpoints(container_config)
                     endpoints = [
@@ -614,6 +658,8 @@ class ScanOrchestrator:
                         self.k8s_client,
                         deployment.namespace,
                         pod_name,
+                        container_args=deployment.container_args,
+                        container=deployment.container_name,
                     )
                     if service_info:
                         access_method, port = service_info
@@ -626,6 +672,7 @@ class ScanOrchestrator:
                                 pod_name=pod_name,
                                 port=port,
                                 timeout=self.timeout,
+                                container=deployment.container_name,
                             )
                             collection_method = "vllm-api-kubectl-exec"
                         else:
@@ -678,11 +725,13 @@ class ScanOrchestrator:
 
         # DCGM profiling metrics -- framework-agnostic (unlike the vLLM
         # block above), attempted for any GPU workload when runtime
-        # collection is enabled. Discovered/scraped at most once per
-        # scan() call via _get_dcgm_metrics()'s cache; here we just attach
-        # whatever it found (or didn't) to this deployment's runtime_state.
+        # collection is enabled. Only the exporters on this deployment's
+        # nodes are scraped (cached per node per scan); here we keep only the
+        # samples for this deployment's own pods.
         if self.enable_runtime_collection:
-            dcgm_metrics = self._get_dcgm_metrics()
+            dcgm_metrics = self.dcgm_collector.collect(
+                self._get_dcgm_scrapes(deployment), deployment.namespace, deployment.pod_names
+            )
             if dcgm_metrics.available:
                 dcgm_state = DCGMRuntimeState(
                     available=True,
@@ -756,6 +805,7 @@ class ScanOrchestrator:
             vllm_config = self.vllm_collector.collect(
                 env_vars=deployment.env_vars,
                 container_args=deployment.container_args,
+                has_command=deployment.container_has_command,
             )
             model_info = self.vllm_parser.parse_model_info(vllm_config)
             inference_config = self.vllm_parser.parse_inference_config(vllm_config)
@@ -875,14 +925,16 @@ class ScanOrchestrator:
         if not nodes:
             return []
 
-        # Sum GPU requests per node across all running pods (all namespaces)
+        # Sum GPU requests per node across all pods bound to a node that
+        # haven't finished (all namespaces). Not just Running: a Pending pod
+        # that is already scheduled (init container downloading weights,
+        # big image pull) holds its GPUs too. If the pod list fails, let it
+        # raise: scan() turns that into a warning and skips this analysis,
+        # instead of treating every GPU node as having zero allocations.
         allocated_per_node: dict[str, int] = {}
-        try:
-            all_pods = self.k8s_client.list_all_pods(
-                field_selector="status.phase=Running",
-            )
-        except Exception:
-            all_pods = []
+        all_pods = self.k8s_client.list_all_pods(
+            field_selector="status.phase!=Succeeded,status.phase!=Failed",
+        )
 
         # Nodes running a pod that reaches the GPU through the NVIDIA runtime
         # without requesting nvidia.com/gpu (e.g. vLLM pods sharing one GPU
@@ -1055,6 +1107,11 @@ class ScanOrchestrator:
             if not pod.spec:
                 continue
 
+            # Already bound to a node: it holds its GPUs (still starting up,
+            # e.g. pulling an image), so it isn't blocked demand.
+            if pod.spec.node_name:
+                continue
+
             # Sum GPU requests across all containers in this pod
             gpus_needed = 0
             for container in (pod.spec.containers or []):
@@ -1102,7 +1159,11 @@ class ScanOrchestrator:
                 list((container.command or []) + (container.args or [])) if container else []
             )
             env_vars = self.discovery._extract_env_vars(pod)
-            vllm_config = self.vllm_collector.collect(env_vars=env_vars, container_args=container_args)
+            vllm_config = self.vllm_collector.collect(
+                env_vars=env_vars,
+                container_args=container_args,
+                has_command=bool(container.command) if container else True,
+            )
             parallelism_strategy = derive_parallelism_strategy(
                 vllm_config.tensor_parallel_size, vllm_config.pipeline_parallel_size
             )
@@ -1114,6 +1175,7 @@ class ScanOrchestrator:
                     gpus_needed=gpus_needed,
                     pending_minutes=pending_minutes,
                     parallelism_strategy=parallelism_strategy,
+                    raw_pod_name=raw_name,
                 )
             )
             logger.debug(

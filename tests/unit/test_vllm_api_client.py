@@ -16,7 +16,9 @@ from piqc.collectors.vllm_api_client import (
     VLLMLatencyMetrics,
     VLLMThroughputMetrics,
     VLLMCacheMetrics,
+    KubectlExecVLLMClient,
     discover_vllm_service,
+    port_from_args,
 )
 
 
@@ -388,14 +390,18 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 # TYPE vllm:kv_cache_usage_perc gauge
 vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.26
 """)
-        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.26)
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(26.0)
 
     def test_kv_cache_usage_old_name(self) -> None:
         metrics = self._populate("""
 # TYPE vllm:gpu_cache_usage_perc gauge
 vllm:gpu_cache_usage_perc{model_name="m"} 0.45
 """)
-        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.45)
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(45.0)
+
+    def test_cpu_cache_usage_is_percent(self) -> None:
+        metrics = self._populate("vllm:cpu_cache_usage_perc{model_name=\"m\"} 0.12\n")
+        assert metrics.cache.cpu_cache_usage_percent == pytest.approx(12.0)
 
     def test_prefix_cache_counters_total_suffix(self) -> None:
         """Counters are published with a _total suffix; hit rate is derived from them (#27)."""
@@ -569,3 +575,116 @@ def requests_exc(msg: str) -> Exception:
     import requests
 
     return requests.exceptions.ConnectionError(msg)
+
+
+class TestKubectlExecHealth:
+    """kubectl exec health checks must see the HTTP status (issue #46)."""
+
+    @staticmethod
+    def _exec_client(responses: dict[str, tuple[str, str]]) -> Mock:
+        """exec_in_pod mock answering by port and tool, e.g. {"8000:python3": ("200\\n", "")}."""
+        def exec_in_pod(pod_name, namespace, command, **kwargs):
+            tool = command[0]
+            port = next(
+                (p for p in ("8000", "8080", "9000") if f"localhost:{p}" in " ".join(command)),
+                None,
+            )
+            return responses.get(f"{port}:{tool}", ("", "Traceback ... ConnectionRefusedError"))
+
+        client = Mock()
+        client.list_pods.return_value = []
+        client.exec_in_pod.side_effect = exec_in_pod
+        return client
+
+    def test_failed_exec_is_not_healthy(self) -> None:
+        # Nothing listening: python3 prints nothing, curl reports 000
+        client = self._exec_client({"8000:curl": ("000", ""), "8080:curl": ("000", "")})
+        assert discover_vllm_service(client, "default", "vllm-pod") is None
+
+    def test_503_is_not_healthy(self) -> None:
+        client = self._exec_client({"8000:curl": ("503", "")})
+        api = KubectlExecVLLMClient(client, "default", "vllm-pod", port=8000)
+        assert api.get_health() is False
+        metrics = api.get_runtime_metrics()
+        assert metrics.api_available is False
+        assert metrics.health_status == "unavailable"
+
+    def test_200_is_healthy(self) -> None:
+        client = self._exec_client({"8000:python3": ("200\n", "")})
+        assert KubectlExecVLLMClient(client, "default", "vllm-pod", port=8000).get_health()
+        assert discover_vllm_service(client, "default", "vllm-pod") == ("kubectl-exec", 8000)
+
+    def test_curl_fallback_200(self) -> None:
+        client = self._exec_client({"8080:curl": ("200", "")})
+        assert discover_vllm_service(client, "default", "vllm-pod") == ("kubectl-exec", 8080)
+
+    def test_port_from_container_args(self) -> None:
+        client = self._exec_client({"9000:python3": ("200\n", "")})
+        args = ["vllm", "serve", "m", "--port", "9000"]
+        assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
+            "kubectl-exec", 9000,
+        )
+
+    def test_port_from_args_forms(self) -> None:
+        assert port_from_args(["--port", "9000"]) == 9000
+        assert port_from_args(["--port=9001"]) == 9001
+        assert port_from_args(["sh", "-c", "vllm serve m --port 9002"]) == 9002
+        assert port_from_args(["vllm", "serve", "m"]) is None
+        assert port_from_args(["--port", "$(PORT)"]) is None
+
+    def test_port_ignores_other_commands_in_sh_c(self) -> None:
+        script = "ray start --head --port=6379 && vllm serve m"
+        assert port_from_args(["sh", "-c", script]) is None
+        assert port_from_args(["sh", "-c", "vllm serve m --port 9000 && sleep 1"]) == 9000
+        assert port_from_args(["sh", "-c", "vllm serve m; ray start --port 6379"]) is None
+        assert port_from_args(["python3", "-m", "vllm.entrypoints.openai.api_server", "--port", "9001"]) == 9001
+
+    def test_ray_port_falls_back_to_common_ports(self) -> None:
+        client = self._exec_client({"8000:python3": ("200\n", "")})
+        args = ["sh", "-c", "ray start --head --port=6379 && vllm serve m"]
+        assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
+            "kubectl-exec", 8000,
+        )
+
+    def test_arg_port_tried_before_common_ports(self) -> None:
+        # --port says 9000 but nothing answers there; 8000 is still tried
+        client = self._exec_client({"8000:python3": ("200\n", "")})
+        args = ["vllm", "serve", "m", "--port", "9000"]
+        assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
+            "kubectl-exec", 8000,
+        )
+
+
+class TestExecContainerName:
+    """kubectl exec must name the container on multi-container pods (issue #48)."""
+
+    def test_kubectl_exec_client_passes_container(self) -> None:
+        from piqc.collectors.vllm_api_client import KubectlExecVLLMClient
+
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ("ok", "")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", container="vllm")
+
+        client._exec_curl("/metrics")
+
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"
+
+    def test_discover_service_passes_container(self) -> None:
+        k8s = Mock()
+        k8s.list_pods.return_value = []
+        k8s.exec_in_pod.return_value = ("200", "")
+
+        result = discover_vllm_service(k8s, "default", "vllm-pod", container="vllm")
+
+        assert result == ("kubectl-exec", 8000)
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"
+
+    def test_exec_health_check_passes_container(self) -> None:
+        from piqc.collectors.vllm_api_client import KubectlExecVLLMClient
+
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ("200", "")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", container="vllm")
+
+        assert client.get_health() is True
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"

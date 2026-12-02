@@ -175,3 +175,13 @@ class TestAnalyzePendingGpuPods:
         result = orch._analyze_pending_gpu_pods()
 
         assert result == []
+
+    def test_scheduled_pending_pod_is_not_blocked_demand(self):
+        """Bound to a node but still starting (init container, image pull):
+        it already holds its GPUs, so it isn't waiting for them (#53)."""
+        orch = _make_orchestrator()
+        pod = _make_pending_pod()
+        pod.spec.node_name = "gpu-node-1"
+        orch.k8s_client.list_all_pods.return_value = [pod]
+
+        assert orch._analyze_pending_gpu_pods() == []

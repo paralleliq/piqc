@@ -75,7 +75,20 @@ VLLM_CLI_INDICATORS = {
 VLLM_ENTRYPOINT_PATTERNS = [
     re.compile(r"vllm\.entrypoints\.", re.IGNORECASE),
     re.compile(r"python\s+-m\s+vllm", re.IGNORECASE),
+    re.compile(r"(?:^|[\s/])vllm\s+serve\b", re.IGNORECASE),
 ]
+
+# SGLang shares many CLI flags with vLLM (--trust-remote-code,
+# --quantization, ...), so these mark a pod as not vLLM unless it also has
+# a vLLM image or entrypoint. --model-path is SGLang's flag (vLLM uses --model).
+# The image pattern is matched against the repo name only (last path segment,
+# tag stripped), so a registry path or model name containing "sglang" doesn't count.
+SGLANG_IMAGE_REPO_PATTERN = re.compile(r"sglang", re.IGNORECASE)
+SGLANG_ENTRYPOINT_PATTERNS = [
+    re.compile(r"sglang\.launch_server", re.IGNORECASE),
+    re.compile(r"-m\s+sglang\b", re.IGNORECASE),
+]
+SGLANG_CLI_INDICATORS = {"--model-path"}
 
 # Pod labels that indicate vLLM (weight: 0.10)
 VLLM_LABEL_INDICATORS = {
@@ -250,6 +263,10 @@ class FrameworkDetector:
         if self._is_gpu_infra_pod(pod):
             return "unknown", 0.0
 
+        # SGLang pods would otherwise pass the vLLM threshold on shared CLI flags
+        if self._is_sglang_pod(pod):
+            return "unknown", 0.1
+
         # Check vLLM
         vllm_confidence = self._calculate_vllm_confidence(pod)
         if vllm_confidence >= 0.2:  # Threshold for positive detection
@@ -314,6 +331,23 @@ class FrameworkDetector:
     
 
     
+    def _is_sglang_pod(self, pod: V1Pod) -> bool:
+        """True for an SGLang pod with no vLLM image or entrypoint."""
+        sglang = bool(self._extract_cli_args(pod) & SGLANG_CLI_INDICATORS)
+        for container in self._get_all_containers(pod):
+            command = " ".join((container.command or []) + (container.args or []))
+            image = container.image or ""
+            if self._matches_patterns(image, VLLM_IMAGE_PATTERNS):
+                return False
+            if any(p.search(command) for p in VLLM_ENTRYPOINT_PATTERNS):
+                return False
+            repo = image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]
+            if SGLANG_IMAGE_REPO_PATTERN.search(repo):
+                sglang = True
+            if any(p.search(command) for p in SGLANG_ENTRYPOINT_PATTERNS):
+                sglang = True
+        return sglang
+
     def _calculate_ray_confidence(self, pod: V1Pod) -> float:
         """Calculate confidence score for Ray Serve detection."""
         labels = (pod.metadata.labels or {}) if pod.metadata else {}
@@ -462,8 +496,10 @@ class DeploymentDiscovery:
         
         # Extract container details
         container = self._get_main_container(pod)
+        container_name = container.name if container else None
         container_image = container.image if container else None
         container_args = list((container.command or []) + (container.args or [])) if container else []
+        container_has_command = bool(container.command) if container else True
         
         # Extract environment variables
         env_vars = self._extract_env_vars(pod)
@@ -490,8 +526,10 @@ class DeploymentDiscovery:
             pod_names=[pod_name],
             detected_at=datetime.utcnow(),
             created_at=pod.metadata.creation_timestamp,
+            container_name=container_name,
             container_image=container_image,
             container_args=container_args,
+            container_has_command=container_has_command,
             env_vars=env_vars,
             labels=labels,
             gpu_count=gpu_count,
@@ -595,10 +633,34 @@ class DeploymentDiscovery:
         return owner[0] if owner else None
 
     def _get_main_container(self, pod: V1Pod) -> Optional[V1Container]:
-        """Get the main container from a pod."""
+        """Get the main container from a pod.
+
+        Injected sidecars (istio-proxy, linkerd-proxy) can come first, so take
+        the container that looks like vLLM, else one that requests a GPU,
+        else the first one.
+        """
         if not pod.spec or not pod.spec.containers:
             return None
-        return pod.spec.containers[0]
+        containers = pod.spec.containers
+        for container in containers:
+            if self._looks_like_vllm(container):
+                return container
+        for container in containers:
+            limits = (container.resources.limits or {}) if container.resources else {}
+            if GPU_RESOURCE_KEYS.intersection(limits):
+                return container
+        return containers[0]
+
+    @staticmethod
+    def _looks_like_vllm(container: V1Container) -> bool:
+        """Same image, entrypoint and CLI flag signals the detector scores."""
+        if any(p.search(container.image or "") for p in VLLM_IMAGE_PATTERNS):
+            return True
+        args = (container.command or []) + (container.args or [])
+        command = " ".join(args)
+        if any(p.search(command) for p in VLLM_ENTRYPOINT_PATTERNS):
+            return True
+        return any(arg.split("=")[0] in VLLM_CLI_INDICATORS for arg in args)
     
     def _extract_env_vars(self, pod: V1Pod) -> dict[str, str]:
         """Extract environment variables from pod containers."""
@@ -642,7 +704,7 @@ class DeploymentDiscovery:
         if not pod.spec or not pod.spec.containers:
             return None
 
-        container = pod.spec.containers[0]
+        container = self._get_main_container(pod)
         if not container.resources or not container.resources.requests:
             return None
 

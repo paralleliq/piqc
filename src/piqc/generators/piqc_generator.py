@@ -268,7 +268,9 @@ class PIQCGenerator:
         kind." Left absent rather than guessed; fragmentation_v1's `when`
         clause doesn't require it, only the messageTemplate references it.
         """
-        workload_id = f"ns/{pod.namespace}/pod/{pod.pod_name}"
+        # Keyed by the pod's own name: replicas of one Deployment share
+        # pod.pod_name (the owner name) and would collide.
+        workload_id = f"ns/{pod.namespace}/pod/{pod.raw_pod_name or pod.pod_name}"
 
         facts: dict[str, FactValue] = {
             "job.pendingGpuCount": FactValue(
@@ -632,16 +634,23 @@ class PIQCGenerator:
         if gpus and len(gpus) > 0:
             gpu = gpus[0]
 
-            # hardware.gpuType (required)
+            # hardware.gpuType (required). GPUs inferred from node labels
+            # (orchestrator fallback when nvidia-smi gave nothing) carry the
+            # node but no pod_name, and are not an nvidia-smi reading.
             if gpu.type:
+                from_node_labels = gpu.pod_name is None and gpu.node is not None
                 facts["hardware.gpuType"] = FactValue(
                     value=gpu.type,
                     source=Source(
+                        type=SourceType.K8S_API,
+                        method="node_labels",
+                        ref=gpu.node,
+                    ) if from_node_labels else Source(
                         type=SourceType.POD_EXEC,
                         method="nvidia-smi",
                         ref=gpu.pod_name,
                     ),
-                    data_confidence=Confidence.HIGH,
+                    data_confidence=Confidence.MEDIUM if from_node_labels else Confidence.HIGH,
                     observed_at=self._timestamp,
                 )
 
@@ -703,10 +712,12 @@ class PIQCGenerator:
         if gpus and len(gpus) > 0:
             gpu = gpus[0]
 
-            # obs.gpu.utilAvgPct (required)
-            if gpu.utilization is not None:
+            # obs.gpu.utilAvgPct (required). Averaged over every GPU, the
+            # same way the table computes it, not just gpus[0].
+            utilizations = [g.utilization for g in gpus if g.utilization is not None]
+            if utilizations:
                 facts["obs.gpu.utilAvgPct"] = FactValue(
-                    value=gpu.utilization,
+                    value=round(sum(utilizations) / len(utilizations), 1),
                     source=Source(
                         type=SourceType.POD_EXEC,
                         method="nvidia-smi",
@@ -1264,17 +1275,8 @@ class PIQCGenerator:
                     data_confidence=Confidence.HIGH,
                     observed_at=self._timestamp,
                 )
-        else:
-            # No HPA configured - autoscaling disabled
-            facts["autoscaling.enabled"] = FactValue(
-                value=False,
-                source=Source(
-                    type=SourceType.SCANNER,
-                    method="hpa_absence",
-                ),
-                data_confidence=Confidence.HIGH,
-                observed_at=self._timestamp,
-            )
+        # No autoscaling info means HPAs weren't read, not that there is no HPA,
+        # so leave autoscaling.enabled out rather than guess False.
 
     def _extract_placement_facts(
         self,

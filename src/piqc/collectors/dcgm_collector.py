@@ -37,6 +37,10 @@ logger = get_logger(__name__)
 _DCGM_SERVICE_NAME_HINTS = ("dcgm-exporter", "nvidia-dcgm-exporter", "dcgm")
 _DCGM_DEFAULT_PORT = 9400
 
+# Pod IPs aren't routable from outside the cluster (e.g. a laptop scan), so
+# fail fast on connect instead of waiting the full read timeout per node.
+_SCRAPE_CONNECT_TIMEOUT_SECONDS = 3
+
 # DCGM profiling field names -- ratios in [0, 1] in the exporter's own
 # output, converted to percentages here to match this codebase's other
 # *Pct fact conventions (obs.gpu.utilAvgPct, etc.).
@@ -45,15 +49,20 @@ _DRAM_ACTIVE_METRIC = "DCGM_FI_PROF_DRAM_ACTIVE"
 _SM_ACTIVE_METRIC = "DCGM_FI_PROF_SM_ACTIVE"
 
 
+# Labels DCGM Exporter adds to each GPU's samples in Kubernetes mode,
+# naming the pod the GPU is assigned to. The pod_name/pod_namespace pair is
+# what older exporters (and --use-old-namespace) emit.
+_POD_LABELS = ("pod", "pod_name")
+_NAMESPACE_LABELS = ("namespace", "pod_namespace")
+
+
 @dataclass
 class DCGMProfilingMetrics:
-    """Node/cluster-scoped average of DCGM's profiling counters, across
-    whichever GPUs the discovered exporter reports on -- DCGM Exporter
-    isn't tied to one workload's pod the way vLLM's own /metrics is, so
-    there's no single "this workload's GPU" to isolate without a device-ID
-    cross-reference the exporter doesn't expose the same way piqc's own
-    pod-to-GPU mapping does. None for any field DCGM Exporter isn't
-    running, isn't reachable, or doesn't expose -- never a default guess.
+    """Average of DCGM's profiling counters over the GPUs assigned to one
+    workload's pods, matched by the pod/namespace labels DCGM Exporter adds
+    in Kubernetes mode. None for any field DCGM Exporter isn't running,
+    isn't reachable, doesn't expose, or has no samples for this workload's
+    pods -- never a default guess and never another workload's GPUs.
     """
 
     available: bool = False
@@ -62,39 +71,51 @@ class DCGMProfilingMetrics:
     sm_active_pct: Optional[float] = None
 
 
-def discover_dcgm_exporter(k8s_client: Any) -> Optional[str]:
-    """Find a DCGM Exporter Service by name convention and return its
-    scrape base URL (e.g. "http://10.0.1.5:9400"), or None if none is
-    found. Never raises -- a failed service listing is treated the same as
-    "not found."
+def discover_dcgm_exporter(k8s_client: Any) -> dict[str, str]:
+    """Find a DCGM Exporter Service by name convention and return the
+    scrape base URL of each exporter pod behind it, keyed by the node it
+    runs on (e.g. {"gpu-node-1": "http://10.0.1.5:9400"}). Not the
+    Service's ClusterIP: kube-proxy would send each scrape to one random
+    node's exporter. Empty if none is found. Never raises -- a failed
+    listing is treated the same as "not found."
     """
     try:
         services = k8s_client.list_all_services()
     except Exception as e:
         logger.debug(f"Failed to list services for DCGM discovery: {e}")
-        return None
+        return {}
 
     for svc in services:
         name = (svc.metadata.name or "").lower() if svc.metadata else ""
         if not any(hint in name for hint in _DCGM_SERVICE_NAME_HINTS):
             continue
 
-        cluster_ip = svc.spec.cluster_ip if svc.spec else None
-        if not cluster_ip or cluster_ip == "None":
-            # Headless service (cluster_ip "None") -- no single stable
-            # address to scrape without per-pod IP resolution this
-            # collector doesn't do. Skip rather than guess an address.
+        selector = svc.spec.selector if svc.spec else None
+        if not selector:
+            continue
+        label_selector = ",".join(f"{k}={v}" for k, v in sorted(selector.items()))
+        try:
+            pods = k8s_client.list_pods(svc.metadata.namespace, label_selector=label_selector)
+        except Exception as e:
+            logger.debug(f"Failed to list DCGM Exporter pods: {e}")
             continue
 
-        port = _DCGM_DEFAULT_PORT
-        for p in (svc.spec.ports or []) if svc.spec else []:
-            if p.name and "metrics" in p.name.lower():
-                port = p.port
-                break
+        urls: dict[str, str] = {}
+        for pod in pods:
+            pod_ip = pod.status.pod_ip if pod.status else None
+            node_name = pod.spec.node_name if pod.spec else None
+            if not pod_ip or not node_name:
+                continue
+            port = _DCGM_DEFAULT_PORT
+            for container in (pod.spec.containers or []) if pod.spec else []:
+                for p in container.ports or []:
+                    if p.name and "metrics" in p.name.lower():
+                        port = p.container_port
+            urls[node_name] = f"http://{pod_ip}:{port}"
+        if urls:
+            return urls
 
-        return f"http://{cluster_ip}:{port}"
-
-    return None
+    return {}
 
 
 class DCGMCollector:
@@ -105,23 +126,49 @@ class DCGMCollector:
         self.timeout = timeout
         self._parser = PrometheusMetricsParser()
 
-    def collect(self, base_url: str) -> DCGMProfilingMetrics:
-        """Fetch and parse DCGM's profiling metrics. Any failure --
-        unreachable endpoint, bad response, or an exporter that doesn't
-        expose these specific fields -- returns available=False with every
-        value None, not a partial or fabricated result."""
+    def scrape(self, base_url: str) -> Optional[str]:
+        """Fetch one exporter pod's raw /metrics text, or None if it is
+        unreachable or returns an error."""
         try:
-            response = requests.get(f"{base_url}/metrics", timeout=self.timeout)
+            response = requests.get(
+                f"{base_url}/metrics",
+                timeout=(_SCRAPE_CONNECT_TIMEOUT_SECONDS, self.timeout),
+            )
             response.raise_for_status()
         except Exception as e:
             logger.debug(f"DCGM Exporter unreachable at {base_url}: {e}")
-            return DCGMProfilingMetrics(available=False)
+            return None
+        return response.text
 
-        parsed = self._parser.parse(response.text)
+    def collect(
+        self, metrics_texts: list[str], namespace: str, pod_names: list[str]
+    ) -> DCGMProfilingMetrics:
+        """Average DCGM's profiling metrics over the GPUs whose pod/namespace
+        labels match this workload's pods, across every exporter scraped.
+        No matching samples -- exporter missing, not in Kubernetes mode, or
+        the fields not exposed -- returns available=False with every value
+        None, not another workload's or a node-wide number."""
+        pods = set(pod_names)
+        samples: dict[str, list[float]] = {}
+        for text in metrics_texts:
+            for line in text.splitlines():
+                match = self._parser.METRIC_LINE_PATTERN.match(line.strip())
+                if not match:
+                    continue
+                labels = dict(self._parser.LABEL_PATTERN.findall(match.group("labels") or ""))
+                pod = next((labels[k] for k in _POD_LABELS if labels.get(k)), None)
+                pod_namespace = next((labels[k] for k in _NAMESPACE_LABELS if labels.get(k)), None)
+                if pod not in pods or pod_namespace != namespace:
+                    continue
+                try:
+                    value = float(match.group("value"))
+                except ValueError:
+                    continue
+                samples.setdefault(match.group("name"), []).append(value)
 
-        tensor_active = self._average_gauge(parsed, _TENSOR_ACTIVE_METRIC)
-        dram_active = self._average_gauge(parsed, _DRAM_ACTIVE_METRIC)
-        sm_active = self._average_gauge(parsed, _SM_ACTIVE_METRIC)
+        tensor_active = self._average(samples.get(_TENSOR_ACTIVE_METRIC))
+        dram_active = self._average(samples.get(_DRAM_ACTIVE_METRIC))
+        sm_active = self._average(samples.get(_SM_ACTIVE_METRIC))
 
         if tensor_active is None and dram_active is None and sm_active is None:
             return DCGMProfilingMetrics(available=False)
@@ -133,22 +180,9 @@ class DCGMCollector:
             sm_active_pct=sm_active,
         )
 
-    def _average_gauge(self, parsed: dict[str, Any], metric_name: str) -> Optional[float]:
-        """DCGM Exporter reports one labeled sample per GPU (e.g.
-        DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{gpu="0",...}) -- the same
-        multi-label-gauge shape PrometheusMetricsParser already handles
-        generically (see its own labeled-metric branch), so this just
-        averages across whatever GPUs the exporter reported on. Converts
-        DCGM's [0, 1] ratio convention to a percentage.
-        """
-        value = parsed.get(metric_name)
-        if value is None:
+    def _average(self, samples: Optional[list[float]]) -> Optional[float]:
+        """Average one metric's per-GPU samples, converting DCGM's [0, 1]
+        ratio convention to a percentage."""
+        if not samples:
             return None
-        if isinstance(value, dict):
-            samples = [v for v in value.values() if isinstance(v, int | float)]
-            if not samples:
-                return None
-            return round(100.0 * (sum(samples) / len(samples)), 1)
-        if isinstance(value, int | float):
-            return round(100.0 * value, 1)
-        return None
+        return round(100.0 * (sum(samples) / len(samples)), 1)
