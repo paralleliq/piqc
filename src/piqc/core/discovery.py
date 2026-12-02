@@ -464,6 +464,7 @@ class DeploymentDiscovery:
         container = self._get_main_container(pod)
         container_image = container.image if container else None
         container_args = list((container.command or []) + (container.args or [])) if container else []
+        container_has_command = bool(container.command) if container else True
         
         # Extract environment variables
         env_vars = self._extract_env_vars(pod)
@@ -492,6 +493,7 @@ class DeploymentDiscovery:
             created_at=pod.metadata.creation_timestamp,
             container_image=container_image,
             container_args=container_args,
+            container_has_command=container_has_command,
             env_vars=env_vars,
             labels=labels,
             gpu_count=gpu_count,

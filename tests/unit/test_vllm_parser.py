@@ -252,7 +252,9 @@ class TestVLLMCollector:
         """vllm/vllm-openai's entrypoint is `vllm serve`, so args start with the model."""
         collector = VLLMCollector()
 
-        config = collector.collect({}, ["meta-llama/Llama-3.1-8B-Instruct", "--tensor-parallel-size", "2"])
+        config = collector.collect(
+            {}, ["meta-llama/Llama-3.1-8B-Instruct", "--tensor-parallel-size", "2"], has_command=False
+        )
 
         assert config.model_name == "meta-llama/Llama-3.1-8B-Instruct"
         assert config.tensor_parallel_size == 2
@@ -270,9 +272,47 @@ class TestVLLMCollector:
     def test_launcher_is_not_a_model(self) -> None:
         collector = VLLMCollector()
 
-        assert collector.collect({}, ["/entrypoint.sh", "--tensor-parallel-size", "2"]).model_name is None
+        assert collector.collect(
+            {}, ["/entrypoint.sh", "--tensor-parallel-size", "2"], has_command=False
+        ).model_name is None
         assert collector.collect({}, ["python3", "-m", "vllm.entrypoints.openai.api_server"]).model_name is None
         assert collector.collect({}, ["vllm", "serve", "--model", "m"]).model_name == "m"
+
+    def test_init_wrapper_is_not_a_model(self) -> None:
+        collector = VLLMCollector()
+        rest = ["--", "python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "m"]
+
+        # command set: no first-arg fallback at all
+        assert collector.collect({}, ["dumb-init"] + rest).model_name == "m"
+        assert collector.collect({}, ["/usr/bin/tini"] + rest).model_name == "m"
+        # wrappers skipped even when they come in args only
+        assert collector.collect({}, ["dumb-init"] + rest, has_command=False).model_name == "m"
+        assert collector.collect({}, ["/usr/bin/tini"] + rest, has_command=False).model_name == "m"
+        assert collector.collect({}, ["env", "FOO=1", "vllm"], has_command=False).model_name is None
+
+    def test_first_arg_fallback_needs_no_command(self) -> None:
+        collector = VLLMCollector()
+
+        assert collector.collect({}, ["my-launcher", "--tensor-parallel-size", "2"]).model_name is None
+
+    def test_positional_model_variable_resolved_from_env(self) -> None:
+        collector = VLLMCollector()
+        env = {"MODEL_NAME": "meta-llama/Llama-3.1-8B"}
+
+        for args in (
+            ["vllm", "serve", "$(MODEL_NAME)"],
+            ["sh", "-c", "vllm serve $MODEL_NAME --tensor-parallel-size 2"],
+            ["sh", "-c", "vllm serve ${MODEL_NAME}"],
+        ):
+            assert collector.collect(env, args).model_name == "meta-llama/Llama-3.1-8B", args
+
+    def test_unresolved_variable_does_not_override_env(self) -> None:
+        collector = VLLMCollector()
+        env = {"MODEL": "meta-llama/Llama-3.1-8B"}
+
+        config = collector.collect(env, ["sh", "-c", "vllm serve $MODEL_PATH"])
+
+        assert config.model_name == "meta-llama/Llama-3.1-8B"
 
 
 class TestVLLMParser:

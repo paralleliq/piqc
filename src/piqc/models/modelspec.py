@@ -554,6 +554,9 @@ class InferenceDeployment(BaseModel):
     # Raw data for further processing
     container_image: Optional[str] = Field(None, description="Container image")
     container_args: list[str] = Field(default_factory=list, description="Container arguments")
+    container_has_command: bool = Field(
+        True, description="Whether the container overrides the image entrypoint"
+    )
     env_vars: dict[str, str] = Field(default_factory=dict, description="Environment variables")
     labels: dict[str, str] = Field(default_factory=dict, description="Pod labels")
     

@@ -756,6 +756,7 @@ class ScanOrchestrator:
             vllm_config = self.vllm_collector.collect(
                 env_vars=deployment.env_vars,
                 container_args=deployment.container_args,
+                has_command=deployment.container_has_command,
             )
             model_info = self.vllm_parser.parse_model_info(vllm_config)
             inference_config = self.vllm_parser.parse_inference_config(vllm_config)
@@ -1102,7 +1103,11 @@ class ScanOrchestrator:
                 list((container.command or []) + (container.args or [])) if container else []
             )
             env_vars = self.discovery._extract_env_vars(pod)
-            vllm_config = self.vllm_collector.collect(env_vars=env_vars, container_args=container_args)
+            vllm_config = self.vllm_collector.collect(
+                env_vars=env_vars,
+                container_args=container_args,
+                has_command=bool(container.command) if container else True,
+            )
             parallelism_strategy = derive_parallelism_strategy(
                 vllm_config.tensor_parallel_size, vllm_config.pipeline_parallel_size
             )
