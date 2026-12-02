@@ -14,11 +14,13 @@ from rich.console import Console
 
 from piqc import __version__
 from piqc.core.k8s_client import K8sClient
+from piqc.core.modes import ExecutionContext
 from piqc.core.orchestrator import ScanOrchestrator
 from piqc.generators.json_generator import JSONGenerator
 from piqc.generators.piqc_generator import PIQCGenerator
 from piqc.generators.table_generator import TableGenerator, format_duration
 from piqc.generators.yaml_generator import YAMLGenerator
+from piqc.models.coverage import CoverageReport
 from piqc.utils.exceptions import (
     KubernetesConnectionError,
     RBACPermissionError,
@@ -29,6 +31,24 @@ from piqc.utils.logger import setup_logging, get_logger
 # Use a wide fixed width when running without a TTY (e.g. kubectl logs, CI)
 console = Console() if sys.stdout.isatty() else Console(width=220, force_terminal=True)
 logger = get_logger(__name__)
+
+
+def write_coverage_report(report: CoverageReport, output_format: str, output_dir: str) -> str:
+    """Write the coverage report as coverage.json or coverage.yaml and return the path."""
+    import dataclasses
+    import json
+
+    import yaml
+
+    os.makedirs(output_dir, exist_ok=True)
+    data = dataclasses.asdict(report)
+    path = os.path.join(output_dir, f"coverage.{output_format}")
+    with open(path, "w") as f:
+        if output_format == "yaml":
+            yaml.safe_dump(data, f, sort_keys=False)
+        else:
+            json.dump(data, f, indent=2)
+    return path
 
 
 def print_header() -> None:
@@ -178,12 +198,6 @@ def main() -> None:
     help="Disable pod exec (skip GPU metrics collection)",
 )
 @click.option(
-    "--no-logs",
-    is_flag=True,
-    default=False,
-    help="Disable log reading",
-)
-@click.option(
     "--coverage",
     is_flag=True,
     default=False,
@@ -220,15 +234,10 @@ def main() -> None:
     help="Collect runtime metrics via vLLM API. Default: enabled",
 )
 @click.option(
-    "--aggregate/--no-aggregate",
-    default=True,
-    help="Aggregate metrics across pod replicas. Default: aggregate",
-)
-@click.option(
     "--mode",
     type=click.Choice(["auto", "remote", "incluster", "dry-run"]),
     default="auto",
-    help="Execution mode. Default: auto-detect",
+    help="Execution mode. dry-run skips pod exec and vLLM API calls. Default: auto-detect",
 )
 @click.option(
     "--output-piqc",
@@ -288,14 +297,12 @@ def scan(
     output: str,
     timeout: int,
     no_exec: bool,
-    no_logs: bool,
     coverage: bool,
     workers: int,
     verbose: bool,
     debug: bool,
     combined: bool,
     collect_runtime: bool,
-    aggregate: bool,
     mode: str,
     output_piqc: bool,
     gpu_cost: Optional[float],
@@ -322,8 +329,8 @@ def scan(
         # Collect runtime metrics via vLLM API
         piqc scan --collect-runtime
         
-        # JSON output without aggregation
-        piqc scan --format json --no-aggregate
+        # JSON output
+        piqc scan --format json
         
         # Table output (no files generated)
         piqc scan --format table
@@ -384,12 +391,13 @@ def scan(
             console.print_exception()
         sys.exit(1)
     
+    exec_context = ExecutionContext.detect(None if mode == "auto" else mode)
+
     # Initialize orchestrator
     orchestrator = ScanOrchestrator(
         k8s_client=k8s_client,
-        enable_exec=not no_exec,
-        enable_logs=not no_logs,
-        enable_runtime_collection=collect_runtime,
+        enable_exec=not no_exec and exec_context.should_exec_pods(),
+        enable_runtime_collection=collect_runtime and exec_context.should_collect_runtime_metrics(),
         enable_coverage=coverage,
         workers=workers,
         timeout=timeout,
@@ -525,6 +533,10 @@ def scan(
         console.print()
         table_gen = TableGenerator(console)
         table_gen.print_coverage_summary(result.coverage)
+    elif result.coverage:
+        coverage_file = write_coverage_report(result.coverage, output_format, output)
+        print_info("Coverage report generated:")
+        console.print(f"       File: {coverage_file}")
 
     # Contribute anonymized benchmarks if requested
     if contribute_benchmarks and result.modelspecs:
