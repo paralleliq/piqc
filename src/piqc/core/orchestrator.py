@@ -650,6 +650,7 @@ class ScanOrchestrator:
         # Collect runtime metrics via vLLM API
         runtime_state: Optional[RuntimeState] = None
         has_runtime_metrics = False
+        engine_version: Optional[str] = None  # from the engine's own /version
         
         if self.enable_runtime_collection and deployment.framework == "vllm":
             for pod_name in deployment.pod_names[:1]:
@@ -685,6 +686,7 @@ class ScanOrchestrator:
 
                         if vllm_metrics.api_available:
                             has_runtime_metrics = True
+                            engine_version = vllm_metrics.engine_version
                             runtime_state = RuntimeState(
                                 collection_method=collection_method,
                                 vllm=VLLMRuntimeState(
@@ -764,7 +766,7 @@ class ScanOrchestrator:
             model=model_info,
             engine=EngineInfo(
                 name=deployment.framework,
-                version=None,
+                version=engine_version,
                 framework=None,
                 detection_confidence=deployment.confidence,
             ),
