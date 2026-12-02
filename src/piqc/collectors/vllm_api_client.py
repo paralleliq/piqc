@@ -325,6 +325,7 @@ def _exec_health_ok(
     pod_name: str,
     port: int,
     timeout: int,
+    container: Optional[str] = None,
 ) -> bool:
     """GET /health inside the pod via kubectl exec, True only on HTTP 200.
 
@@ -346,6 +347,7 @@ def _exec_health_ok(
                 pod_name=pod_name,
                 namespace=namespace,
                 command=command,
+                container=container,
             )
         except Exception as e:
             logger.debug(f"kubectl exec {command[0]} health check failed on port {port}: {e}")
@@ -373,6 +375,7 @@ class KubectlExecVLLMClient:
         port: int = 8000,
         timeout: int = DEFAULT_TIMEOUT,
         scrape_interval: float = SCRAPE_INTERVAL_SECONDS,
+        container: Optional[str] = None,
     ) -> None:
         """
         Initialize kubectl exec-based vLLM client.
@@ -383,10 +386,12 @@ class KubectlExecVLLMClient:
             pod_name: Pod name.
             port: vLLM API port.
             timeout: Request timeout.
+            container: Container to exec into (needed on multi-container pods).
         """
         self.k8s_client = k8s_client
         self.namespace = namespace
         self.pod_name = pod_name
+        self.container = container
         self.port = port
         self.timeout = timeout
         self.scrape_interval = scrape_interval
@@ -412,6 +417,7 @@ class KubectlExecVLLMClient:
                 pod_name=self.pod_name,
                 namespace=self.namespace,
                 command=["python3", "-c", python_cmd],
+                container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
                 return stdout
@@ -424,6 +430,7 @@ class KubectlExecVLLMClient:
                 pod_name=self.pod_name,
                 namespace=self.namespace,
                 command=["curl", "-s", "-m", str(self.timeout), url],
+                container=self.container,
             )
             if stdout is not None and "executable file not found" not in (stderr or ""):
                 return stdout
@@ -435,7 +442,8 @@ class KubectlExecVLLMClient:
     def get_health(self) -> bool:
         """Check vLLM server health via kubectl exec."""
         return _exec_health_ok(
-            self.k8s_client, self.namespace, self.pod_name, self.port, self.timeout
+            self.k8s_client, self.namespace, self.pod_name, self.port, self.timeout,
+            container=self.container,
         )
     
     def get_models(self) -> list[dict[str, Any]]:
@@ -738,12 +746,13 @@ class VLLMAPIClient:
             'vllm:request_success_total', 'vllm_request_success_total')))
 
         # Cache metrics
-        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first
+        # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first.
+        # vLLM reports 0-1 fractions; store 0-100 percents, which is what we emit.
         metrics.cache.gpu_cache_usage_percent = s(self._get(parsed,
             'vllm:kv_cache_usage_perc', 'vllm_kv_cache_usage_perc',
-            'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc'))
+            'vllm:gpu_cache_usage_perc', 'vllm_gpu_cache_usage_perc')) * 100
         metrics.cache.cpu_cache_usage_percent = s(self._get(parsed,
-            'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc'))
+            'vllm:cpu_cache_usage_perc', 'vllm_cpu_cache_usage_perc')) * 100
         metrics.cache.prefix_cache_hit_rate = s(self._get(parsed,
             'vllm:cpu_prefix_cache_hit_rate', 'vllm_cpu_prefix_cache_hit_rate'))
         # Counters are exposed with a _total suffix; the parser keeps names as-is
@@ -829,6 +838,7 @@ def discover_vllm_service(
     namespace: str,
     pod_name: str,
     container_args: Optional[list[str]] = None,
+    container: Optional[str] = None,
 ) -> Optional[tuple[str, Optional[int]]]:
     """
     Discover vLLM service endpoint for a pod.
@@ -843,6 +853,7 @@ def discover_vllm_service(
         pod_name: Pod name to find service for.
         container_args: vLLM container command/args. A --port there is
             tried before the common ports.
+        container: Container to exec into (needed on multi-container pods).
 
     Returns:
         Tuple of (access_method, port) where:
@@ -881,7 +892,7 @@ def discover_vllm_service(
     # Fallback: Use kubectl exec for remote access
     try:
         for port in common_ports:
-            if _exec_health_ok(k8s_client, namespace, pod_name, port, timeout=3):
+            if _exec_health_ok(k8s_client, namespace, pod_name, port, timeout=3, container=container):
                 logger.debug(f"Found vLLM API via kubectl exec on port {port}")
                 return ("kubectl-exec", port)
 

@@ -390,14 +390,18 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 # TYPE vllm:kv_cache_usage_perc gauge
 vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.26
 """)
-        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.26)
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(26.0)
 
     def test_kv_cache_usage_old_name(self) -> None:
         metrics = self._populate("""
 # TYPE vllm:gpu_cache_usage_perc gauge
 vllm:gpu_cache_usage_perc{model_name="m"} 0.45
 """)
-        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(0.45)
+        assert metrics.cache.gpu_cache_usage_percent == pytest.approx(45.0)
+
+    def test_cpu_cache_usage_is_percent(self) -> None:
+        metrics = self._populate("vllm:cpu_cache_usage_perc{model_name=\"m\"} 0.12\n")
+        assert metrics.cache.cpu_cache_usage_percent == pytest.approx(12.0)
 
     def test_prefix_cache_counters_total_suffix(self) -> None:
         """Counters are published with a _total suffix; hit rate is derived from them (#27)."""
@@ -649,3 +653,38 @@ class TestKubectlExecHealth:
         assert discover_vllm_service(client, "default", "vllm-pod", container_args=args) == (
             "kubectl-exec", 8000,
         )
+
+
+class TestExecContainerName:
+    """kubectl exec must name the container on multi-container pods (issue #48)."""
+
+    def test_kubectl_exec_client_passes_container(self) -> None:
+        from piqc.collectors.vllm_api_client import KubectlExecVLLMClient
+
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ("ok", "")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", container="vllm")
+
+        client._exec_curl("/metrics")
+
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"
+
+    def test_discover_service_passes_container(self) -> None:
+        k8s = Mock()
+        k8s.list_pods.return_value = []
+        k8s.exec_in_pod.return_value = ("200", "")
+
+        result = discover_vllm_service(k8s, "default", "vllm-pod", container="vllm")
+
+        assert result == ("kubectl-exec", 8000)
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"
+
+    def test_exec_health_check_passes_container(self) -> None:
+        from piqc.collectors.vllm_api_client import KubectlExecVLLMClient
+
+        k8s = Mock()
+        k8s.exec_in_pod.return_value = ("200", "")
+        client = KubectlExecVLLMClient(k8s, "default", "vllm-pod", container="vllm")
+
+        assert client.get_health() is True
+        assert k8s.exec_in_pod.call_args.kwargs["container"] == "vllm"

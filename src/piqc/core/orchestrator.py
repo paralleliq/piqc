@@ -496,6 +496,7 @@ class ScanOrchestrator:
                     gpu_metrics = self.gpu_collector.collect(
                         pod_name=pod_name,
                         namespace=deployment.namespace,
+                        container=deployment.container_name,
                     )
                     if gpu_metrics:
                         has_gpu_metrics = True
@@ -546,6 +547,7 @@ class ScanOrchestrator:
                 cpu_metrics = self.cpu_collector.collect(
                     pod_name=pod_name,
                     namespace=deployment.namespace,
+                    container=deployment.container_name,
                 )
                 if cpu_metrics:
                     has_cpu_metrics = True
@@ -573,7 +575,9 @@ class ScanOrchestrator:
                 field_selector=f"metadata.name={deployment.pod_names[0]}",
             )
             if pods:
-                container_config = self.config_collector.collect_container_config(pods[0])
+                container_config = self.config_collector.collect_container_config(
+                    pods[0], deployment.container_name
+                )
                 if container_config:
                     endpoint_infos = self.config_collector.detect_endpoints(container_config)
                     endpoints = [
@@ -615,6 +619,7 @@ class ScanOrchestrator:
                         deployment.namespace,
                         pod_name,
                         container_args=deployment.container_args,
+                        container=deployment.container_name,
                     )
                     if service_info:
                         access_method, port = service_info
@@ -627,6 +632,7 @@ class ScanOrchestrator:
                                 pod_name=pod_name,
                                 port=port,
                                 timeout=self.timeout,
+                                container=deployment.container_name,
                             )
                             collection_method = "vllm-api-kubectl-exec"
                         else:
@@ -876,14 +882,14 @@ class ScanOrchestrator:
         if not nodes:
             return []
 
-        # Sum GPU requests per node across all running pods (all namespaces)
+        # Sum GPU requests per node across all running pods (all namespaces).
+        # If the pod list fails, let it raise: scan() turns that into a
+        # warning and skips this analysis, instead of treating every GPU
+        # node as having zero allocations.
         allocated_per_node: dict[str, int] = {}
-        try:
-            all_pods = self.k8s_client.list_all_pods(
-                field_selector="status.phase=Running",
-            )
-        except Exception:
-            all_pods = []
+        all_pods = self.k8s_client.list_all_pods(
+            field_selector="status.phase=Running",
+        )
 
         # Nodes running a pod that reaches the GPU through the NVIDIA runtime
         # without requesting nvidia.com/gpu (e.g. vLLM pods sharing one GPU
