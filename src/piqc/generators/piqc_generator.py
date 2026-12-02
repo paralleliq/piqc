@@ -1080,21 +1080,21 @@ class PIQCGenerator:
                     observed_at=vllm.collection_timestamp or self._timestamp,
                 )
 
-            # obs.rps.avg (Requests Per Second - using active requests as instantaneous proxy)
-            # Note: True RPS requires rate calculation from counter, using running+waiting as proxy
-            if vllm.requests_running is not None or vllm.requests_waiting is not None:
-                active_requests = (vllm.requests_running or 0) + (vllm.requests_waiting or 0)
-                if active_requests > 0:
-                    facts["obs.rps.avg"] = FactValue(
-                        value=active_requests,
-                        source=Source(
-                            type=SourceType.HTTP_METRICS,
-                            method="GET /metrics",
-                        ),
-                        data_confidence=Confidence.LOW,  # Proxy for RPS
-                        observed_at=vllm.collection_timestamp or self._timestamp,
-                        units="requests",
-                    )
+            # obs.rps.avg: finished requests per second between the two
+            # /metrics scrapes (rate of vllm:request_success_total). Left out
+            # when no rate could be measured; concurrency is already in
+            # obs.vllm.requestsRunning / obs.vllm.requestsWaiting.
+            if vllm.requests_per_sec is not None:
+                facts["obs.rps.avg"] = FactValue(
+                    value=vllm.requests_per_sec,
+                    source=Source(
+                        type=SourceType.HTTP_METRICS,
+                        method="GET /metrics",
+                    ),
+                    data_confidence=Confidence.MEDIUM,
+                    observed_at=vllm.collection_timestamp or self._timestamp,
+                    units="requests/s",
+                )
 
     def _extract_model_facts(
         self,

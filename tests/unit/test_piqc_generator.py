@@ -72,6 +72,7 @@ def create_test_modelspec(
     prompt_tokens_p50: float | None = None,
     generation_tokens_p50: float | None = None,
     generation_tokens_p95: float | None = None,
+    requests_per_sec: float | None = None,
 ) -> ModelSpec:
     """Create a test ModelSpec with configurable parameters."""
     runtime_state = None
@@ -89,6 +90,7 @@ def create_test_modelspec(
                 prompt_tokens_p50=prompt_tokens_p50,
                 generation_tokens_p50=generation_tokens_p50,
                 generation_tokens_p95=generation_tokens_p95,
+                requests_per_sec=requests_per_sec,
                 api_available=True,
                 health_status="healthy",
                 collection_timestamp="2024-01-01T00:00:00Z",
@@ -780,6 +782,31 @@ class TestRuntimeMetrics:
 
             facts = data["objects"][0]["facts"]
             assert facts["obs.vllm.requestsRunning"]["value"] == 5
+
+    def _facts(self, modelspec: ModelSpec) -> dict:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = PIQCGenerator().generate([modelspec], tmpdir)
+            with open(output_file) as f:
+                return json.load(f)["objects"][0]["facts"]
+
+    def test_rps_avg_is_request_rate_not_concurrency(self) -> None:
+        """obs.rps.avg is the measured request rate, not running + waiting (#81)."""
+        facts = self._facts(create_test_modelspec(include_runtime=True, requests_per_sec=1.6))
+        assert facts["obs.rps.avg"]["value"] == 1.6
+        assert facts["obs.rps.avg"]["units"] == "requests/s"
+        # Concurrency is still reported on its own facts
+        assert facts["obs.vllm.requestsRunning"]["value"] == 5
+        assert facts["obs.vllm.requestsWaiting"]["value"] == 2
+
+    def test_rps_avg_absent_without_measured_rate(self) -> None:
+        """No rate measured: obs.rps.avg is left out, no concurrency fallback (#81)."""
+        facts = self._facts(create_test_modelspec(include_runtime=True))
+        assert "obs.rps.avg" not in facts
+
+    def test_rps_avg_zero_when_idle(self) -> None:
+        """A measured rate of 0 (no requests finished in the window) is reported."""
+        facts = self._facts(create_test_modelspec(include_runtime=True, requests_per_sec=0.0))
+        assert facts["obs.rps.avg"]["value"] == 0.0
 
     def test_extract_vllm_kv_cache_usage(self) -> None:
         """Test obs.vllm.kvCacheUsagePct from runtime state."""

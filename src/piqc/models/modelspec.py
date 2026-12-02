@@ -354,6 +354,12 @@ class VLLMRuntimeState(BaseModel):
     generation_tokens_per_sec: Optional[float] = Field(
         None, alias="generationTokensPerSec", description="Generation token throughput"
     )
+    requests_per_sec: Optional[float] = Field(
+        None,
+        alias="requestsPerSec",
+        description="Finished requests per second between two /metrics scrapes "
+        "(rate of vllm:request_success_total). None when it can't be measured.",
+    )
     generation_tokens_p50: Optional[float] = Field(
         None,
         alias="generationTokensP50",

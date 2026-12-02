@@ -50,6 +50,9 @@ class VLLMRequestMetrics:
     waiting: int = 0
     swapped: int = 0
     success_total: int = 0
+    # Finished requests per second between the two /metrics scrapes. None
+    # when it can't be measured (only one scrape, counter missing or reset).
+    requests_per_second: Optional[float] = None
 
 
 @dataclass
@@ -759,6 +762,10 @@ class VLLMAPIClient:
             'vllm:num_requests_swapped', 'vllm_num_requests_swapped')))
         metrics.requests.success_total = int(s(self._get(parsed,
             'vllm:request_success_total', 'vllm_request_success_total')))
+        # Request rate: change in the finished-request counter (summed over
+        # finished_reason) between the two scrapes, same as the token rates.
+        metrics.requests.requests_per_second = self._rate(parsed, previous, elapsed,
+            'vllm:request_success_total', 'vllm_request_success_total')
 
         # Cache metrics
         # vLLM renamed gpu_cache_usage_perc to kv_cache_usage_perc; read the new name first.

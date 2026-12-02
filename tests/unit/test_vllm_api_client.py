@@ -377,6 +377,64 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
 
         assert metrics.throughput.generation_tokens_per_second == 0.0
         assert metrics.latency.ttft_p95 == 0.095  # no window, lifetime fallback
+
+    @pytest.mark.parametrize("prefix", ["vllm:", "vllm_"])
+    @patch("piqc.collectors.vllm_api_client.time.monotonic")
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_get_runtime_metrics_request_rate_from_two_scrapes(
+        self,
+        mock_metrics: Mock,
+        mock_models: Mock,
+        mock_health: Mock,
+        mock_monotonic: Mock,
+        prefix: str,
+    ) -> None:
+        """Request rate is the change in request_success_total, summed over
+        finished_reason, between the two scrapes; not running + waiting (#81)."""
+        mock_health.return_value = True
+        mock_models.return_value = [{"id": "llama-7b"}]
+        mock_monotonic.side_effect = [100.0, 105.0]
+        first = f"""
+{prefix}num_requests_running 24
+{prefix}request_success_total{{finished_reason="stop"}} 100
+{prefix}request_success_total{{finished_reason="length"}} 20
+"""
+        # 8 requests finished in 5 s, across two finished_reason series
+        second = f"""
+{prefix}num_requests_running 24
+{prefix}request_success_total{{finished_reason="stop"}} 102
+{prefix}request_success_total{{finished_reason="length"}} 26
+"""
+        mock_metrics.side_effect = [first, second]
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
+        metrics = client.get_runtime_metrics()
+
+        assert metrics.requests.running == 24
+        assert metrics.requests.requests_per_second == pytest.approx(1.6)
+
+    @patch.object(VLLMAPIClient, "get_health")
+    @patch.object(VLLMAPIClient, "get_models")
+    @patch.object(VLLMAPIClient, "get_metrics_raw")
+    def test_get_runtime_metrics_request_rate_unset_with_single_scrape(
+        self,
+        mock_metrics: Mock,
+        mock_models: Mock,
+        mock_health: Mock,
+    ) -> None:
+        """With one scrape there is no request rate (no concurrency fallback)."""
+        mock_health.return_value = True
+        mock_models.return_value = [{"id": "llama-7b"}]
+        mock_metrics.side_effect = [
+            'vllm:num_requests_running 24\nvllm:request_success_total{finished_reason="stop"} 100\n',
+            Exception("connection reset"),
+        ]
+        client = VLLMAPIClient("http://localhost:8000", scrape_interval=0)
+        metrics = client.get_runtime_metrics()
+
+        assert metrics.requests.running == 24
+        assert metrics.requests.requests_per_second is None
     def _populate(self, text: str) -> VLLMRuntimeMetrics:
         client = VLLMAPIClient("http://localhost:8000")
         metrics = VLLMRuntimeMetrics()

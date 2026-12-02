@@ -702,6 +702,7 @@ class ScanOrchestrator:
                                     e2e_p99=vllm_metrics.latency.e2e_p99,
                                     prompt_tokens_per_sec=vllm_metrics.throughput.prompt_tokens_per_second,
                                     generation_tokens_per_sec=vllm_metrics.throughput.generation_tokens_per_second,
+                                    requests_per_sec=vllm_metrics.requests.requests_per_second,
                                     prompt_tokens_total=vllm_metrics.throughput.prompt_tokens_total,
                                     prompt_tokens_p95=vllm_metrics.throughput.prompt_tokens_p95,
                                     prompt_tokens_p50=vllm_metrics.throughput.prompt_tokens_p50,
