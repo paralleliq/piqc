@@ -44,6 +44,7 @@ def _named_pod(name: str, labels: dict, pod_ip: str, node: str = "node-a") -> Mo
     pod = _fake_pod(pod_ip, node)
     pod.metadata.name = name
     pod.metadata.labels = labels
+    pod.metadata.deletion_timestamp = None
     return pod
 
 
@@ -94,12 +95,14 @@ class TestDiscoverDCGMExporter:
             _fake_service("otel-collector"),
             _fake_service("some-other-service"),
         ]
+        k8s_client.list_all_pods.return_value = []
 
         assert discover_dcgm_exporter(k8s_client) == {}
 
     def test_service_without_selector_is_skipped(self) -> None:
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter", selector={})]
+        k8s_client.list_all_pods.return_value = []
 
         assert discover_dcgm_exporter(k8s_client) == {}
 
@@ -108,13 +111,16 @@ class TestDiscoverDCGMExporter:
         as 'not found'."""
         k8s_client = Mock()
         k8s_client.list_all_services.side_effect = Exception("connection refused")
+        k8s_client.list_all_pods.return_value = []
 
         assert discover_dcgm_exporter(k8s_client) == {}
+        k8s_client.list_all_pods.assert_called_once()
 
     def test_pod_listing_failure_returns_empty(self) -> None:
         k8s_client = Mock()
         k8s_client.list_all_services.return_value = [_fake_service("dcgm-exporter")]
         k8s_client.list_pods.side_effect = Exception("forbidden")
+        k8s_client.list_all_pods.return_value = []
 
         assert discover_dcgm_exporter(k8s_client) == {}
 
@@ -145,6 +151,16 @@ class TestDiscoverDCGMExporter:
         ]
 
         assert discover_dcgm_exporter(k8s_client) == {}
+
+    def test_terminating_exporter_pod_is_skipped(self) -> None:
+        """During a DaemonSet rollout the old pod is still Running; keep the new one."""
+        k8s_client = Mock()
+        k8s_client.list_all_services.return_value = []
+        old = _named_pod("dcgm-exporter-old", {}, "10.0.1.5")
+        old.metadata.deletion_timestamp = "2026-12-03T11:00:00Z"
+        k8s_client.list_all_pods.return_value = [_named_pod("dcgm-exporter-new", {}, "10.0.1.9"), old]
+
+        assert discover_dcgm_exporter(k8s_client) == {"node-a": "http://10.0.1.9:9400"}
 
     def test_service_match_skips_pod_fallback(self) -> None:
         k8s_client = Mock()

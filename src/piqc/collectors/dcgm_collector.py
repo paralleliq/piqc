@@ -97,7 +97,9 @@ def _exporter_urls(pods: Any) -> dict[str, str]:
 
 def _is_exporter_pod(pod: Any) -> bool:
     meta = pod.metadata
-    if not meta:
+    # a terminating pod keeps phase Running; during a DaemonSet rollout it
+    # would overwrite the new pod's URL on the same node
+    if not meta or meta.deletion_timestamp:
         return False
     name = (meta.name or "").lower()
     if name.startswith(_DCGM_POD_NAME_PREFIXES):
