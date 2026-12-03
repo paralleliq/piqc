@@ -11,9 +11,8 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 ## [1.12.0] - 2026-12-03
 
 This release comes out of a full review of the scanner and the first real-cluster
-test on GKE (spot and on-demand L4s, vLLM v0.34). Most changes make facts that were
-wrong or misleading correct. If you consume the facts bundle, read **Upgrade notes**
-first.
+test on GKE (spot L4s, vLLM v0.34). If you consume the facts bundle, read
+**Upgrade notes** first.
 
 ### Upgrade notes
 - `obs.vllm.kvCacheUsagePct` is now 0-100. It was sent as a 0-1 fraction although its unit was `%`, so an 85% full cache went out as `0.85`. (#62)
