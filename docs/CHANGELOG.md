@@ -8,8 +8,55 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-03
+
+This release comes out of a full review of the scanner and the first real-cluster
+test on GKE (spot and on-demand L4s, vLLM v0.34). Most changes make facts that were
+wrong or misleading correct. If you consume the facts bundle, read **Upgrade notes**
+first.
+
+### Upgrade notes
+- `obs.vllm.kvCacheUsagePct` is now 0-100. It was sent as a 0-1 fraction although its unit was `%`, so an 85% full cache went out as `0.85`. (#62)
+- `obs.rps.avg` is now completed requests per second, measured between two `/metrics` scrapes. It used to be the number of requests in flight (24 running requests came out as 24 req/s when the real rate was about 1.6). It is left out when no request finished in the window while some are running, and has LOW confidence below 5 completed requests. (#83)
+- Throughput, TTFT, TPOT and latency percentiles cover the last ~5 s (two scrapes) instead of the pod's lifetime. (#40)
+- Some facts are now left out when piqc doesn't know them, instead of being sent as a confident `false`: `autoscaling.enabled` (piqc doesn't read HPAs) (#65), and `vllm.enableChunkedPrefill` when no flag sets it (vLLM enables it by default) (#82).
+- `runtime.engineVersion` is the version vLLM reports at `GET /version`, not the image tag. A pod on `vllm/vllm-openai:latest` used to report `"latest"`. (#86)
+- Pods owned by a Job are reported as that Job, or its CronJob, instead of kind `Pod`. (#43)
+- `--aggregate` / `--no-aggregate` and `--no-logs` are removed; they were parsed and ignored. Passing them now fails with `No such option`. The helm chart never passed them. (#66)
+
+### Added
+- `hardware.capacityType` (`spot` or `on-demand`) on inference workloads and on node workloads, from the node's labels (GKE, EKS, AKS, Karpenter). On spot nodes the built-in on-demand price is marked as an upper bound. (#84)
+- `runtime.dtypeSource` (`explicit` or `default`), and `vllm.dtype` is `auto` (vLLM's own default) when `--dtype` is unset. (#45)
+- `PIQC_VLLM_API_KEY` for vLLM servers started with `--api-key`. Without it the model name is read from the `model_name` label on `/metrics`, which needs no key, and the per-scan 401 warning is gone. The key is never logged. (#41)
+- `--mode dry-run` now actually turns off pod exec and vLLM API calls. (#66)
+- A real-cluster release check, `tests/cluster/run.sh`: creates a throwaway GKE cluster with L4s and checks vLLM, SGLang, vLLM under Ray, the helm CronJob push, DCGM, spot detection and tensor parallel 2 against real servers. (#87, #91)
+
 ### Fixed
-- vLLM servers started with `--api-key` no longer produce a `/v1/models` 401 warning per scan. Set `PIQC_VLLM_API_KEY` to send the key (never logged); without it, the loaded model name is read from the `model_name` label on `/metrics`, which needs no auth. (#32)
+- **DCGM**
+  - GKE's managed DCGM exporter is found. It has no Service, so piqc reported no DCGM facts on GKE. (#90)
+  - Each workload gets the DCGM metrics of its own GPUs. The exporter was scraped through its Service, so one random node's numbers were attached to every workload. (#77)
+- **GPU capacity and cost**
+  - Idle GPUs and pending GPU pods are reported (and pushed) when no inference is running. Before, a cluster of idle GPUs printed "No inference deployments found" and pushed nothing. (#70)
+  - A pending pod that is already scheduled (pulling its image, in an init container) holds its GPUs: its node is no longer reported as unallocated, and the pod is no longer counted as blocked demand. (#67)
+  - A GPU node shared through the NVIDIA runtime without an `nvidia.com/gpu` request is no longer reported as unallocated. (#37)
+  - If the cluster-wide pod list fails, node capacity analysis is skipped with a warning instead of reporting every GPU node as fully unallocated. (#63)
+  - Idle and misplaced GPU-hours are no longer counted twice in the total leak. (#64)
+  - `$/1K tokens` and MFU are per replica. With 4 replicas they were 4x too high and 4x too low. (#72)
+  - GPU tier lookup no longer matches A10 inside A100 or L4 inside L40S. (#71)
+  - MoE models are tiered by total parameters (Mixtral-8x7B is no longer treated as a 7B model). (#69)
+- **vLLM**
+  - KV cache and prefix cache metrics are read under their renamed names, with fallback to the old ones. (#35)
+  - The exec health check requires HTTP 200 (a dead server looked healthy and idle) and reads `--port`, including in `ray start --port=... && vllm serve --port ...` commands. (#68)
+  - The model is read from a positional `vllm serve <model>` and from `sh -c "..."` scripts. (#73)
+  - A value after a boolean flag is read (`--enable-chunked-prefill False` was read as on), and `--no-<flag>` reads as false. (#42)
+  - On pods with a sidecar (Istio, Linkerd) exec runs in the vLLM container, not the proxy. (#75)
+- **Other**
+  - CPU usage and limit come from the container's cgroup, not the host-wide `/proc/stat`. (#74)
+  - GPUs reporting `[N/A]` memory (unified memory, e.g. GB10 / DGX Spark) are no longer dropped. (#39)
+  - GPU operator pods (operator, validators, toolkit, MIG manager) are no longer reported as inference workloads, and coverage counts nodes per infra category. (#38)
+  - ServiceMonitor selectors with `matchExpressions` are matched. (#36)
+  - Smaller correctness fixes: `obs.gpu.utilAvgPct` averages all GPUs like the table, memory sizes round instead of truncating, GPU type inferred from node labels has medium confidence. (#76)
+  - Lead capture never sends from tests or CI, and only sends real numbers. (#44)
 
 ## [1.11.0] — 2026-10-28
 
@@ -226,7 +273,8 @@ See [GOVERNANCE.md](GOVERNANCE.md) and open [Issues](https://github.com/parallel
 
 ---
 
-[Unreleased]: https://github.com/paralleliq/piqc/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/paralleliq/piqc/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/paralleliq/piqc/compare/v1.11.0...v1.12.0
 [1.2.0]: https://github.com/paralleliq/piqc/releases/tag/v1.2.0
 
 ---
