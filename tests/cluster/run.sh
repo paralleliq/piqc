@@ -211,8 +211,10 @@ drop_l4_pool() { # the project allows 2 L4s: never keep two GPU pools. Fails if 
     log "deleting GPU pool $L4_POOL"
     kubectl -n inference delete deploy --all --wait=true >/dev/null 2>&1
     wait_cluster_ops
-    gcloud container node-pools delete "$L4_POOL" --cluster "$CLUSTER" --region "$REGION" "${G[@]}" --quiet >/dev/null || \
-      echo "deleting $L4_POOL failed"
+    for try in 1 2 3; do   # GKE answers 503 now and then
+      gcloud container node-pools delete "$L4_POOL" --cluster "$CLUSTER" --region "$REGION" "${G[@]}" --quiet >/dev/null && break
+      echo "deleting $L4_POOL failed (try $try/3)"; sleep 60; wait_cluster_ops
+    done
     L4_POOL= L4_NODE= L4_MACHINE= L4_COUNT=0
   fi
   left=$(gpu_pools)
@@ -270,11 +272,11 @@ capacity_of() { # spot | on-demand, from GKE's node label
 
 # ------------------------------------------------------- workloads
 
-# deploy <name> <image> <gpus> <port> <command> <args> [shm]
+# deploy <name> <image> <gpus> <port> <command> <args> [shm] [probe path]
 # command/args are YAML flow lists (JSON arrays work); command "" keeps the
 # image entrypoint. shm=1 mounts a 2Gi memory /dev/shm (NCCL, SGLang, Ray).
 deploy() {
-  local name=$1 image=$2 gpus=$3 port=$4 cmd=$5 args=$6 shm=${7:-0} cmdline="" vol="" mnt=""
+  local name=$1 image=$2 gpus=$3 port=$4 cmd=$5 args=$6 shm=${7:-0} probe=${8:-/health} cmdline="" vol="" mnt=""
   [ -n "$cmd" ] && cmdline="command: $cmd"
   if [ "$shm" = 1 ]; then
     vol="volumes: [{name: shm, emptyDir: {medium: Memory, sizeLimit: 2Gi}}]"
@@ -303,7 +305,7 @@ spec:
         ports: [{containerPort: $port}]
         resources: {limits: {nvidia.com/gpu: $gpus}}
         $mnt
-        readinessProbe: {httpGet: {path: /health, port: $port}, initialDelaySeconds: 30, periodSeconds: 10}
+        readinessProbe: {httpGet: {path: $probe, port: $port}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 5}
 ---
 apiVersion: v1
 kind: Service
@@ -311,7 +313,20 @@ metadata: {name: $name, namespace: inference}
 spec: {selector: {app: $name}, ports: [{port: $port, targetPort: $port}]}
 EOF
   # the vLLM image is ~10 GB and takes ~5 min to pull; SGLang's is bigger
-  kubectl -n inference rollout status "deploy/$name" --timeout=45m
+  wait_ready "$name" 45
+}
+
+wait_ready() { # wait_ready <deployment> [minutes]: poll until 1 pod is ready.
+  # Not `rollout status`: when the spot node is preempted mid-pull, the pod is
+  # recreated and rollout status gave up after ~6 min instead of the timeout.
+  local name=$1 mins=${2:-45} n
+  for _ in $(seq 1 $((mins * 2))); do
+    n=$(kubectl -n inference get deploy "$name" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+    [ "${n:-0}" -ge 1 ] 2>/dev/null && return 0
+    sleep 30
+  done
+  echo "$name not ready after $mins min"
+  return 1
 }
 
 free_gpu() { # scale every inference deployment to 0 and wait for the pods to go
@@ -331,7 +346,7 @@ ensure_vllm() { # ensure_vllm <scenario>: the base vLLM deployment, alone on the
       [ "$d" = deployment.apps/vllm ] || kubectl -n inference scale "$d" --replicas=0 >/dev/null
     done
     kubectl -n inference scale deploy/vllm --replicas=1 >/dev/null
-    kubectl -n inference rollout status deploy/vllm --timeout=45m || ok=0
+    wait_ready vllm 45 || ok=0
   else
     free_gpu
     # small KV cache (512 blocks) so the load in base fills it
@@ -497,7 +512,7 @@ s_sglang() {
   free_gpu
   log "sglang 1. real SGLang server"
   deploy sglang "$SGLANG_IMAGE" 1 30000 '["python3", "-m", "sglang.launch_server"]' \
-    "[\"--model-path\", \"$MODEL\", \"--host\", \"0.0.0.0\", \"--port\", \"30000\", \"--mem-fraction-static\", \"0.7\"]" 1 \
+    "[\"--model-path\", \"$MODEL\", \"--host\", \"0.0.0.0\", \"--port\", \"30000\", \"--mem-fraction-static\", \"0.7\"]" 1 /v1/models \
     || { setup_fail sglang "sglang never became ready"; return; }
   scan sglang-1 --collect-runtime
   check sglang "$OUT/sglang-1/piqc-facts.json" sglang
@@ -518,9 +533,10 @@ s_ray() {
   free_gpu
   # vLLM on 8100, not a default port: if piqc took Ray's --port=6379 (#68) it
   # would fall back to 8000/8080, find nothing, and report no obs.vllm.* facts
+  # current vLLM images no longer ship Ray ("ray: not found"), so install it first
   log "ray: ray start --head --port=6379 && vllm serve --port 8100, in one sh -c"
   deploy vllm-ray "$VLLM_IMAGE" 1 8100 '["sh", "-c"]' \
-    "[\"ray start --head --port=6379 --disable-usage-stats && exec vllm serve $MODEL --port 8100 --max-model-len 2048\"]" 1 \
+    "[\"(command -v ray || python3 -m pip install -q ray || uv pip install --system -q ray) && ray start --head --port=6379 --disable-usage-stats && exec vllm serve $MODEL --port 8100 --max-model-len 2048\"]" 1 \
     || { setup_fail ray "vllm-ray never became ready"; return; }
   scan ray --collect-runtime
   check ray "$OUT/ray/piqc-facts.json" vllm-ray 8100 6379
@@ -545,13 +561,7 @@ s_cronjob() {
   check cronjob "${status:-Timeout}" "$OUT/cronjob-receiver.txt" piqc-test-key
 }
 
-s_dcgm() {
-  ensure_l4 g2-standard-4 1 dcgm || return
-  ensure_vllm dcgm || return
-  log "dcgm: NVIDIA dcgm-exporter on the GPU node, piqc scanning in-cluster"
-  if [ -n "$(kubectl -n gke-managed-system get pods -o name 2>/dev/null | grep -i dcgm)" ]; then
-    line INFO dcgm "GKE managed DCGM pods exist in gke-managed-system; two DCGM instances can't both collect profiling fields, expect empty DCGM_FI_PROF_*"
-  fi
+deploy_own_dcgm() { # NVIDIA dcgm-exporter (DaemonSet + Service dcgm-exporter) in ns dcgm
   kubectl create ns dcgm >/dev/null 2>&1
   # Only the profiling fields piqc reads. Pod mapping on GKE needs
   # device-name GPU ids, and the driver lives under /home/kubernetes/bin/nvidia.
@@ -603,15 +613,41 @@ kind: Service
 metadata: {name: dcgm-exporter, namespace: dcgm}
 spec: {selector: {app: dcgm-exporter}, ports: [{name: metrics, port: 9400, targetPort: 9400}]}
 EOF
-  kubectl -n dcgm rollout status ds/dcgm-exporter --timeout=10m || { setup_fail dcgm "dcgm-exporter not ready"; return; }
+  kubectl -n dcgm rollout status ds/dcgm-exporter --timeout=10m
+}
+
+s_dcgm() {
+  ensure_l4 g2-standard-4 1 dcgm || return
+  ensure_vllm dcgm || return
+  local managed ip port svc prof
+  managed=$(kubectl -n gke-managed-system get pods -o name 2>/dev/null | grep -i 'dcgm-exporter' | head -1)
+  if [ -n "$managed" ]; then
+    # GKE already runs its own DCGM on GPU nodes. A second exporter can't read
+    # the profiling counters (last run: connection refused), and GKE's is what
+    # GKE users actually have, so test piqc against it.
+    log "dcgm: GKE managed DCGM ($managed), piqc scanning in-cluster"
+    line INFO dcgm "using GKE managed DCGM $managed in gke-managed-system, not deploying a second exporter"
+    { kubectl -n gke-managed-system get svc,pods -o wide; kubectl -n gke-managed-system get "$managed" -o yaml; } \
+      > "$OUT/dcgm-managed.txt" 2>&1
+    ip=$(kubectl -n gke-managed-system get "$managed" -o jsonpath='{.status.podIP}')
+    port=$(kubectl -n gke-managed-system get "$managed" -o jsonpath='{.spec.containers[*].ports[*].containerPort}' | awk '{print $1}')
+    svc=$(kubectl -n gke-managed-system get svc -o name 2>/dev/null | grep -i dcgm | tr '\n' ' ')
+    line INFO dcgm "managed exporter Service: ${svc:-none} (piqc finds DCGM by a Service whose name has dcgm in it)"
+  else
+    log "dcgm: NVIDIA dcgm-exporter on the GPU node, piqc scanning in-cluster"
+    deploy_own_dcgm || { setup_fail dcgm "dcgm-exporter not ready"; return; }
+    ip=$(kubectl -n dcgm get pods -l app=dcgm-exporter -o jsonpath='{.items[0].status.podIP}')
+  fi
+  port=${port:-9400}
   ensure_runner || { setup_fail dcgm "in-cluster piqc runner failed, see $OUT/runner-install.txt"; return; }
   start_load vllm 8000
   sleep 45
-  local ip t0 t1
-  ip=$(kubectl -n dcgm get pods -l app=dcgm-exporter -o jsonpath='{.items[0].status.podIP}')
+  local t0 t1
   kubectl -n piqc-system exec piqc-runner -- python3 -c \
-    "import urllib.request; print(urllib.request.urlopen('http://$ip:9400/metrics', timeout=10).read().decode())" \
+    "import urllib.request; print(urllib.request.urlopen('http://$ip:$port/metrics', timeout=10).read().decode())" \
     > "$OUT/dcgm-metrics.txt" 2>&1
+  prof=$(grep -c '^DCGM_FI_PROF_' "$OUT/dcgm-metrics.txt")
+  line INFO dcgm "exporter http://$ip:$port/metrics has $prof DCGM_FI_PROF_* samples (see dcgm-metrics.txt)"
   t0=$(date +%s); runner_scan dcgm; t1=$(date +%s)
   stop_load
   check dcgm "$OUT/dcgm/piqc-facts.json" "$((t1 - t0))" "$DCGM_MAX_SCAN_S" vllm
