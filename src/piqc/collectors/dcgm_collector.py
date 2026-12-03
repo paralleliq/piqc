@@ -71,19 +71,57 @@ class DCGMProfilingMetrics:
     sm_active_pct: Optional[float] = None
 
 
+# Exporter pods with no Service in front: GKE's managed DCGM runs a
+# DaemonSet "dcgm-exporter" in gke-managed-system, labeled
+# app.kubernetes.io/name=gke-managed-dcgm-exporter, and creates no Service.
+_DCGM_POD_NAME_PREFIXES = ("dcgm-exporter", "nvidia-dcgm-exporter")
+_DCGM_POD_LABEL_KEYS = ("app.kubernetes.io/name", "app")
+
+
+def _exporter_urls(pods: Any) -> dict[str, str]:
+    """Scrape base URL of each exporter pod, keyed by its node."""
+    urls: dict[str, str] = {}
+    for pod in pods:
+        pod_ip = pod.status.pod_ip if pod.status else None
+        node_name = pod.spec.node_name if pod.spec else None
+        if not pod_ip or not node_name:
+            continue
+        port = _DCGM_DEFAULT_PORT
+        for container in (pod.spec.containers or []) if pod.spec else []:
+            for p in container.ports or []:
+                if p.name and "metrics" in p.name.lower():
+                    port = p.container_port
+        urls[node_name] = f"http://{pod_ip}:{port}"
+    return urls
+
+
+def _is_exporter_pod(pod: Any) -> bool:
+    meta = pod.metadata
+    # a terminating pod keeps phase Running; during a DaemonSet rollout it
+    # would overwrite the new pod's URL on the same node
+    if not meta or meta.deletion_timestamp:
+        return False
+    name = (meta.name or "").lower()
+    if name.startswith(_DCGM_POD_NAME_PREFIXES):
+        return True
+    labels = meta.labels or {}
+    return any("dcgm-exporter" in str(labels.get(k, "")).lower() for k in _DCGM_POD_LABEL_KEYS)
+
+
 def discover_dcgm_exporter(k8s_client: Any) -> dict[str, str]:
-    """Find a DCGM Exporter Service by name convention and return the
-    scrape base URL of each exporter pod behind it, keyed by the node it
-    runs on (e.g. {"gpu-node-1": "http://10.0.1.5:9400"}). Not the
-    Service's ClusterIP: kube-proxy would send each scrape to one random
-    node's exporter. Empty if none is found. Never raises -- a failed
-    listing is treated the same as "not found."
+    """Find DCGM Exporter pods and return the scrape base URL of each one,
+    keyed by the node it runs on (e.g. {"gpu-node-1": "http://10.0.1.5:9400"}).
+    First by a Service whose name looks like dcgm, then, if there is none
+    (GKE's managed DCGM has no Service), by running pods whose name or app
+    label looks like a dcgm-exporter. Not a Service's ClusterIP: kube-proxy
+    would send each scrape to one random node's exporter. Empty if none is
+    found. Never raises -- a failed listing is treated the same as "not found."
     """
     try:
         services = k8s_client.list_all_services()
     except Exception as e:
         logger.debug(f"Failed to list services for DCGM discovery: {e}")
-        return {}
+        services = []
 
     for svc in services:
         name = (svc.metadata.name or "").lower() if svc.metadata else ""
@@ -100,22 +138,16 @@ def discover_dcgm_exporter(k8s_client: Any) -> dict[str, str]:
             logger.debug(f"Failed to list DCGM Exporter pods: {e}")
             continue
 
-        urls: dict[str, str] = {}
-        for pod in pods:
-            pod_ip = pod.status.pod_ip if pod.status else None
-            node_name = pod.spec.node_name if pod.spec else None
-            if not pod_ip or not node_name:
-                continue
-            port = _DCGM_DEFAULT_PORT
-            for container in (pod.spec.containers or []) if pod.spec else []:
-                for p in container.ports or []:
-                    if p.name and "metrics" in p.name.lower():
-                        port = p.container_port
-            urls[node_name] = f"http://{pod_ip}:{port}"
+        urls = _exporter_urls(pods)
         if urls:
             return urls
 
-    return {}
+    try:
+        pods = k8s_client.list_all_pods(field_selector="status.phase=Running")
+        return _exporter_urls(p for p in pods if _is_exporter_pod(p))
+    except Exception as e:
+        logger.debug(f"Failed to list pods for DCGM discovery: {e}")
+        return {}
 
 
 class DCGMCollector:
