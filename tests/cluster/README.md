@@ -22,10 +22,10 @@ They always run in this order, whatever order you list them in:
 | Scenario | What it deploys | What it checks |
 |---|---|---|
 | `base` | vLLM (Qwen2.5-0.5B, small KV cache) on 1 L4 | vLLM detected with model, port and GPU type; `obs.vllm.kvCacheUsagePct` is a 0-100 percent and matches vLLM's own `/metrics` under 24 concurrent requests; a Pending second replica is reported per pod; the idle L4 is reported on its node workload; `--aggregate` and `--no-logs` are rejected; the helm chart renders without them |
-| `sglang` | an SGLang server (`lmsysorg/sglang`), then a vLLM server whose args mention "sglang" | SGLang is not reported as vLLM; the vLLM server is still vLLM (#76). piqc does not detect SGLang as its own engine yet (#8), so `runtime.engineType == sglang` is reported INCONCLUSIVE until it does |
-| `ray` | vLLM started as `ray start --head --port=6379 && vllm serve ... --port 8100` in one `sh -c` | detected as vLLM, `endpoint.httpPort` is 8100, and `obs.vllm.*` facts exist. 8100 is on purpose: if piqc took Ray's `--port` (#68) it would fall back to 8000/8080, find nothing, and report no `obs.vllm.*` |
+| `sglang` | an SGLang server (`lmsysorg/sglang`, readiness on `/v1/models` because its `/health` runs a generation), then a vLLM server whose args mention "sglang" | SGLang is not reported as vLLM; the vLLM server is still vLLM (#76). piqc does not detect SGLang as its own engine yet (#8), so `runtime.engineType == sglang` is reported INCONCLUSIVE until it does |
+| `ray` | vLLM started as `ray start --head --port=6379 && vllm serve ... --port 8100` in one `sh -c` (Ray is pip-installed first: current vLLM images don't ship it) | detected as vLLM, `endpoint.httpPort` is 8100, and `obs.vllm.*` facts exist. 8100 is on purpose: if piqc took Ray's `--port` (#68) it would fall back to 8000/8080, find nothing, and report no `obs.vllm.*` |
 | `cronjob` | piqc via the helm chart, a dummy API key Secret, and a small in-cluster HTTP receiver as `pushUrl` | a Job created from the CronJob completes, and the receiver got `POST /v1/ingest` with the Bearer key and a bundle containing the vLLM workload |
-| `dcgm` | NVIDIA dcgm-exporter (DaemonSet + Service `dcgm-exporter`) and piqc running in-cluster from this checkout | `obs.gpu.smActivePct` / `tensorActivePct` / `dramActivePct` on the vLLM workload, in 0-100, nonzero under load; the scan takes at most `DCGM_MAX_SCAN_S` (default 120 s, the chart's `activeDeadlineSeconds`) |
+| `dcgm` | GKE's managed DCGM exporter if the node has one (it has no Service; needs #90), else NVIDIA dcgm-exporter (DaemonSet + Service `dcgm-exporter`); piqc running in-cluster from this checkout | `obs.gpu.smActivePct` / `tensorActivePct` / `dramActivePct` on the vLLM workload, in 0-100, nonzero under load; the scan takes at most `DCGM_MAX_SCAN_S` (default 120 s, the chart's `activeDeadlineSeconds`) |
 | `spot` | the base vLLM | `hardware.capacityType` is `spot` (or `on-demand`, from the node's `cloud.google.com/gke-spot` label) on the vLLM workload and on the idle node workload. **Needs the PR that adds `hardware.capacityType` (#80); fails on a piqc without it** |
 | `tp2` | vLLM with `--tensor-parallel-size 2` on one g2-standard-24 (2 L4s) | `runtime.tensorParallel` and `vllm.tensorParallelSize` are 2, `deployment.parallelismStrategy` is `tensor`, `hardware.gpuCount` is 2, `placement.nodeCount` is 1 |
 
@@ -51,7 +51,8 @@ search or a 45 min rollout.
 - **`strategy: Recreate`.** With one GPU, a RollingUpdate can never schedule
   the new pod.
 - **Slow first start.** The vLLM image is about 10 GB and takes about 5 min to
-  pull; the SGLang image is larger. Rollouts wait up to 45 min.
+  pull; the SGLang image (16 GB) about 9 min. Deployments wait up to 45 min for a
+  ready pod, polling, so a spot node replaced mid-pull doesn't end the wait early.
 - **DCGM needs piqc in-cluster.** piqc scrapes dcgm-exporter pod IPs, which a
   laptop can't reach, so `dcgm` copies this checkout into a `python:3.12-slim`
   pod (with the chart's ServiceAccount) and runs the scan there.
@@ -160,8 +161,8 @@ passed 7 / failed 0 / inconclusive 0 / aborted 0
 - `INCONCLUSIVE`: the check couldn't decide (no GPU in stock, load too light,
   a feature piqc doesn't have yet, a crash in `check.py` itself). Not a piqc
   failure, but not a pass either.
-- `INFO`: context, not counted (which node and capacity type a run got, or GKE
-  managed DCGM already running next to the exporter the `dcgm` scenario deploys).
+- `INFO`: context, not counted (which node and capacity type a run got, which DCGM
+  exporter `dcgm` used, how many `DCGM_FI_PROF_*` samples it had).
 - `ABORT`: the run or a scenario stopped: cluster create or delete failed, or
   `tp2` found a GPU pool it couldn't delete (it won't create a second one on a 2-L4 quota).
 
