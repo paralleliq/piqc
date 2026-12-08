@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Fixed
+- The Prometheus coverage check finds ServiceMonitors again. It called a Kubernetes client method that doesn't exist in the pinned version (30.1.0), and the error was swallowed, so every cluster reported "vLLM → Prometheus: 0/N matched". (#95)
+
 ## [1.12.0] - 2026-12-03
 
 This release comes out of a full review of the scanner and the first real-cluster
