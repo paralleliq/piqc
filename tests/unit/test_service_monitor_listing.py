@@ -8,6 +8,7 @@ calling a method it doesn't have fails here.
 from unittest.mock import MagicMock, create_autospec
 
 from kubernetes.client import CustomObjectsApi
+from kubernetes.client.exceptions import ApiException
 
 from piqc.core.k8s_client import K8sClient
 
@@ -33,8 +34,22 @@ def test_lists_service_monitors_across_all_namespaces():
     )
 
 
-def test_api_error_still_returns_empty_list():
+def test_no_prometheus_operator_is_an_empty_list():
     api = create_autospec(CustomObjectsApi, instance=True, spec_set=True)
-    api.list_cluster_custom_object.side_effect = RuntimeError("403")
+    api.list_cluster_custom_object.side_effect = ApiException(status=404)
 
     assert _client(api).list_service_monitors() == []
+
+
+def test_forbidden_is_none_not_an_empty_list():
+    api = create_autospec(CustomObjectsApi, instance=True, spec_set=True)
+    api.list_cluster_custom_object.side_effect = ApiException(status=403)
+
+    assert _client(api).list_service_monitors() is None
+
+
+def test_other_errors_are_none():
+    api = create_autospec(CustomObjectsApi, instance=True, spec_set=True)
+    api.list_cluster_custom_object.side_effect = TimeoutError("timed out")
+
+    assert _client(api).list_service_monitors() is None

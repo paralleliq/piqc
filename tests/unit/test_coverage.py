@@ -225,6 +225,18 @@ class TestObservabilityLayer:
         assert scrape_check.status == "partial"
         assert "0/1" in scrape_check.detail
 
+    def test_servicemonitors_not_listable_is_unknown_not_zero(self) -> None:
+        client = _mock_k8s_client(has_prometheus_operator=True)
+        client.list_service_monitors.return_value = None
+        analyzer = CoverageAnalyzer(client)
+        specs = [create_test_modelspec(name="a", framework="vllm")]
+        report = analyzer.analyze(infra_pod_nodes={}, modelspecs=specs, total_nodes=0)
+
+        scrape_check = next(c for c in report.observability if c.name == "vLLM → Prometheus")
+        assert scrape_check.status == "absent"
+        assert "unknown" in scrape_check.detail
+        assert "0/1" not in scrape_check.detail
+
     def test_servicemonitor_selector_matches_vllm_labels(self) -> None:
         # create_test_modelspec() sets metadata.labels={"app": "vllm"}
         service_monitors = [{"spec": {"selector": {"matchLabels": {"app": "vllm"}}}}]

@@ -203,6 +203,19 @@ class CoverageAnalyzer:
             return []
 
         service_monitors = self.k8s_client.list_service_monitors()
+        if service_monitors is None:
+            # Couldn't list them (RBAC or API error): don't report 0/N as if
+            # nothing were scraping vLLM.
+            return [
+                CoverageCheck(
+                    name="vLLM → Prometheus",
+                    status="absent",
+                    detail=(
+                        "Couldn't list ServiceMonitors (no permission or an API error), "
+                        "so whether vLLM is scraped is unknown."
+                    ),
+                )
+            ]
         # An empty selector is skipped, not treated as "matches everything".
         selectors = [
             selector
