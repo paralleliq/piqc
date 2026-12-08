@@ -646,7 +646,10 @@ class K8sClient:
             typed client model).
         """
         try:
-            result = self.custom_objects_api.list_custom_object_for_all_namespaces(
+            # list_cluster_custom_object lists a namespaced CRD across all
+            # namespaces. list_custom_object_for_all_namespaces does not exist
+            # in the kubernetes client piqc pins (30.1.0).
+            result = self.custom_objects_api.list_cluster_custom_object(
                 group="monitoring.coreos.com",
                 version="v1",
                 plural="servicemonitors",
