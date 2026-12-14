@@ -75,9 +75,15 @@ kubectl apply -f rbac/
 
 ### Pod Exec (`pods/exec`)
 
-PIQC uses `pods/exec` to run `nvidia-smi` for GPU metrics. This permission is sensitive:
+PIQC uses `pods/exec` to run these commands inside inference pods:
 
-- If you do not require GPU metrics, use `--no-exec` to disable pod exec entirely
+- `nvidia-smi`, for GPU metrics
+- `sh -c` with `cat` on files under `/proc` and `/sys/fs/cgroup`, for CPU metrics
+- `python3 -c` or `curl` against `localhost`, to read vLLM's `/health`, `/version`, `/v1/models` and `/metrics` when the pod IP isn't reachable from where PIQC runs
+
+This permission is sensitive:
+
+- Use `--no-exec` to disable pod exec entirely. GPU and CPU metrics are skipped, and vLLM metrics are only collected if the pod IP is reachable over HTTP (for example when running in-cluster)
 - Restrict exec permissions to only the namespaces containing inference workloads
 - Audit exec activity using Kubernetes audit logs
 
@@ -122,7 +128,7 @@ When running in remote mode:
 | Decision | Rationale |
 |---|---|
 | Read-only cluster access by default | PIQC never modifies cluster state |
-| Pod exec is opt-in | `--no-exec` disables exec for sensitive environments |
+| Pod exec can be turned off | `--no-exec` disables every exec for sensitive environments |
 | No network egress from scan results | Output is local only — nothing is sent to external services |
 | No credentials stored | PIQC uses kubeconfig or in-cluster ServiceAccount — no secrets are persisted |
 
