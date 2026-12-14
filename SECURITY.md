@@ -94,6 +94,9 @@ PIQC output files (YAML, JSON, PIQC facts bundles) may contain sensitive operati
 - GPU hardware inventory
 - Kubernetes namespace and deployment names
 - Runtime performance metrics
+- The full pod spec of each inference workload (`podSpecSnapshot`): image, command, args, env, volumes, labels
+
+Credentials in the pod spec are replaced with `<<REDACTED-SET-THIS-FROM-YOUR-SECRET>>` before anything is written. A value is replaced when its env variable, flag or header name says it is a credential (`HF_TOKEN`, `--api-key`, `DB_PASSWORD`), or when it looks like one (`hf_...`, `sk-...`, a JWT, a password inside a URL). References to a Kubernetes Secret (`secretKeyRef`, `$(VAR)`) are kept, they name the secret and don't contain it. A secret under a name that says nothing (`FOO=hunter2`) is not recognised, so keep credentials in Kubernetes Secrets.
 
 **Treat PIQC output files as internal operational data.** Do not commit them to public repositories or share them without review.
 
