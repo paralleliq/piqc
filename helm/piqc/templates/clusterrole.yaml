@@ -11,6 +11,9 @@ rules:
   # That one create is how the K8s API authorizes an exec *session* (e.g.
   # running nvidia-smi to read GPU stats) -- it starts a connection, it does
   # not create or modify any resource. Nothing here can change your cluster.
+  # piqc execs nvidia-smi (GPU), cat on /proc and /sys/fs/cgroup files (CPU),
+  # and python3 or curl against localhost (vLLM API, when the pod IP isn't
+  # reachable).
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
