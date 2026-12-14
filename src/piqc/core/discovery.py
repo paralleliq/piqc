@@ -733,6 +733,6 @@ class DeploymentDiscovery:
         """
         if not pod.spec:
             return None
-        snapshot = redact_pod_spec(ApiClient().sanitize_for_serialization(pod.spec))
+        snapshot = ApiClient().sanitize_for_serialization(pod.spec)
         snapshot["podLabels"] = dict(pod.metadata.labels or {}) if pod.metadata else {}
-        return snapshot
+        return redact_pod_spec(snapshot)

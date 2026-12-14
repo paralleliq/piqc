@@ -182,7 +182,8 @@ def derive_kv_transfer_fields(
     try:
         parsed = json.loads(kv_transfer_config_raw)
     except (json.JSONDecodeError, TypeError):
-        logger.debug(f"Failed to parse --kv-transfer-config as JSON: {kv_transfer_config_raw!r}")
+        # Not the value: it can carry a password
+        logger.debug("Failed to parse --kv-transfer-config as JSON")
         return None, None
 
     if not isinstance(parsed, dict):

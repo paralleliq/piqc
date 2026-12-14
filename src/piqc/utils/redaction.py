@@ -19,12 +19,14 @@ REDACTED = "<<REDACTED-SET-THIS-FROM-YOUR-SECRET>>"
 _SECRET_PART = re.compile(
     r"password|passwd|passphrase|secret|credential|apikey|accesskey|privatekey"
 )
-_SECRET_WORDS = {"auth", "authorization", "bearer", "dsn", "pwd", "sig", "signature"}
+_SECRET_WORDS = {
+    "auth", "authorization", "bearer", "dsn", "pwd", "sig", "signature", "jwt", "cookie",
+}
 # As the last word, what the value is instead of the secret: AUTH_URL, TOKEN_FILE
 _DESCRIBES = {
     "file", "path", "dir", "name", "url", "uri", "endpoint", "mode", "type", "method",
     "provider", "ref", "mount", "enabled", "required", "length", "size", "count", "limit",
-    "ttl", "timeout",
+    "ttl", "timeout", "class",
 }
 # SORT_KEY, --routing-key: not that kind of key
 _OTHER_KEYS = {
@@ -41,6 +43,8 @@ _MODEL_TOKENS = {
 
 _PLAIN = {"", "0", "1", "true", "false", "yes", "no", "on", "off", "none", "null"}
 _NUMBERS = re.compile(r"[\d.,\s]+")
+# DRAFT_TOKENS=4, --long-prefill-token-threshold 131072, --start-token-ids 1,2
+_COUNTS = {"tokens", "threshold", "ids", "budget", "num", "ratio"}
 # $(NAME), ${NAME}, $NAME, or a command that reads the secret from elsewhere
 _REFERENCE = re.compile(r"\$(?:\w+|\{\w+\}|\((?!.*(?:\becho\b|\bprintf\b|<<<))[^()]*\))")
 
@@ -74,10 +78,14 @@ _PAIR = re.compile(
 )
 
 
+def _words(name: str) -> list[str]:
+    camel_split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name)
+    return [w for w in re.split(r"[-_.]+", camel_split.lower()) if w]
+
+
 def is_secret_name(name: str) -> bool:
     """Whether an env variable, flag or header name says its value is a credential."""
-    camel_split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name)
-    words = [w for w in re.split(r"[-_.]+", camel_split.lower()) if w]
+    words = _words(name)
     if not words or words[-1] in _DESCRIBES:
         return False
     for i, word in enumerate(words):
@@ -99,8 +107,13 @@ def _keep(name: str, value: str) -> bool:
     text = value.strip().replace("\\\"", '"').strip("\"'")
     if text.lower() in _PLAIN or text == REDACTED or _REFERENCE.fullmatch(text):
         return True
-    # --long-prefill-token-threshold 131072, --start-token-ids 1,2
-    return "token" in name.lower() and "-" in name and bool(_NUMBERS.fullmatch(text))
+    return _words(name)[-1] in _COUNTS and bool(_NUMBERS.fullmatch(text))
+
+
+def _takes_several(flag: str) -> bool:
+    """vLLM's --api-key takes several keys. After any other flag's value, the
+    next word is something else, often the model."""
+    return _words(flag) in (["api", "key"], ["api", "keys"])
 
 
 def _redact_word(name: str, word: str) -> str:
@@ -122,8 +135,8 @@ def _redact_match(match: "re.Match[str]") -> str:
 def _redact_flag_values(match: "re.Match[str]") -> str:
     name, sep, values = match.group("name", "sep", "value")
     if is_secret_name(name):
-        # vLLM's --api-key takes several keys
-        values = _WORD_RE.sub(lambda m: _redact_word(name, m.group(0)), values)
+        count = 0 if _takes_several(name) else 1
+        values = _WORD_RE.sub(lambda m: _redact_word(name, m.group(0)), values, count=count)
     return f"{name}{sep}{values}"
 
 
@@ -161,6 +174,8 @@ def redact_command(parts: list[Any]) -> list[Any]:
             secret_flag = part if _FLAG_NAME.fullmatch(part) and is_secret_name(part) else ""
         if secret_flag and secret_flag != part:
             out.append(part if _keep(secret_flag, part) else REDACTED)
+            if not _takes_several(secret_flag):
+                secret_flag = ""
         elif equals and _FLAG_NAME.fullmatch(name):
             # A list element is one value, blanks included
             out.append(f"{name}={redact_value(name, value)}")
@@ -182,6 +197,13 @@ def redact_pod_spec(node: Any) -> Any:
     # env entries and probe httpHeaders
     if isinstance(node.get("name"), str) and isinstance(node.get("value"), str):
         out["value"] = redact_value(node["name"], node["value"])
+    # Inline CSI driver settings
+    attributes = node.get("volumeAttributes")
+    if isinstance(attributes, dict):
+        out["volumeAttributes"] = {
+            key: redact_value(key, value) if isinstance(value, str) else value
+            for key, value in attributes.items()
+        }
     # A flag at the end of command can have its value at the start of args
     command = node.get("command") if isinstance(node.get("command"), list) else []
     args = node.get("args") if isinstance(node.get("args"), list) else []

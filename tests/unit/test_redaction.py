@@ -57,6 +57,11 @@ def test_names_that_are_not_secret(name):
     # vLLM accepts several keys after one --api-key
     (["--api-key", SECRET, SECRET, "--port", "80"],
      ["--api-key", REDACTED, REDACTED, "--port", "80"]),
+    # Any other flag takes one value, what follows is kept
+    (["--hf-token", SECRET, "microsoft/phi-4"], ["--hf-token", REDACTED, "microsoft/phi-4"]),
+    (["sh", "-c", f"get --hf-token {SECRET} microsoft/phi-4"],
+     ["sh", "-c", f"get --hf-token {REDACTED} microsoft/phi-4"]),
+    (["--auth-token", "123456789"], ["--auth-token", REDACTED]),
     (["sh", "-c", f"vllm serve m --api-key \\\n  {SECRET} --port 80"],
      ["sh", "-c", f"vllm serve m --api-key \\\n  {REDACTED} --port 80"]),
     (["sh", "-c", f"HF_TOKEN='{SECRET}' vllm serve m"],
@@ -75,6 +80,7 @@ def test_secrets_in_a_command(command, expected):
 @pytest.mark.parametrize("command", [
     ["--model", "microsoft/phi-4", "--max-num-batched-tokens", "131072", "--dtype", "auto"],
     ["--long-prefill-token-threshold", "131072"],
+    ["--speculative-config", '{"draft_tokens": 4}'],
     ["--api-key", "$(VLLM_API_KEY)"],
     ["sh", "-c", "vllm serve m --api-key $VLLM_API_KEY --port 8000"],
     ["sh", "-c", "vllm serve m --api-key $(cat /run/secrets/key) --port 8000"],
@@ -105,6 +111,18 @@ def test_flag_in_command_with_its_value_in_args():
     }
 
 
+def test_csi_volume_attributes():
+    csi = {"driver": "d", "volumeAttributes": {"password": SECRET, "secretProviderClass": "kv"}}
+    assert redact_pod_spec({"csi": csi})["csi"] == {
+        "driver": "d", "volumeAttributes": {"password": REDACTED, "secretProviderClass": "kv"}
+    }
+
+
+def test_numbers_under_token_names():
+    assert redact_value("X-Auth-Token", "918273645") == REDACTED
+    assert redact_value("LONG_PREFILL_TOKEN_THRESHOLD", "131072") == "131072"
+
+
 def test_the_input_is_not_modified_and_the_rest_is_kept():
     spec = {
         "containers": [{"name": "c", "image": "repo/token:1", "env": [
@@ -121,7 +139,7 @@ def test_the_input_is_not_modified_and_the_rest_is_kept():
     assert json.dumps(out) == before.replace(SECRET, REDACTED)
 
 
-def _pod():
+def _pod(model="microsoft/phi-4"):
     return V1Pod(
         metadata=V1ObjectMeta(name="phi-4-0", namespace="inference", labels={"app": "phi-4"}),
         spec=V1PodSpec(
@@ -131,7 +149,7 @@ def _pod():
             containers=[V1Container(
                 name="vllm",
                 image="vllm/vllm-openai:v0.10.0",
-                command=["vllm", "serve", "microsoft/phi-4"],
+                command=["vllm", "serve", model],
                 args=["--max-model-len", "8192", "--api-key", SECRET],
                 env=[
                     V1EnvVar(name="HF_TOKEN", value=SECRET),
@@ -151,11 +169,16 @@ def _pod():
     ["--format", "json"], ["--format", "yaml"], ["--combined", "--format", "json"],
     ["--combined", "--format", "yaml"], ["--output-piqc"],
 ])
-def test_no_output_file_has_the_secret(tmp_path, args):
+@pytest.mark.parametrize("model", [
+    "microsoft/phi-4",
+    f"https://bob:{SECRET}@models.local/microsoft/phi-4",
+    f"https://models.local/microsoft/phi-4?token={SECRET}",
+])
+def test_no_output_file_has_the_secret(tmp_path, args, model):
     k8s = MagicMock()
     k8s.get_connection_info.return_value = {"context": "ctx", "cluster": "c"}
     k8s.context = k8s.cluster_name = "test"
-    k8s.list_pods.return_value = [_pod()]
+    k8s.list_pods.return_value = [_pod(model)]
     k8s.list_nodes.return_value = []
     with patch.object(commands, "K8sClient", return_value=k8s):
         out = CliRunner().invoke(commands.scan, [
@@ -166,8 +189,9 @@ def test_no_output_file_has_the_secret(tmp_path, args):
     text = "".join(p.read_text() for p in files)
     assert SECRET not in text
     assert SECRET not in out.output
-    # Password, api key, env, URL and header, in each file that has the spec
-    assert text.count(REDACTED) == 5 * text.count("podLabels") > 0
+    if model == "microsoft/phi-4":
+        # Password, api key, env, URL and header, in each file that has the spec
+        assert text.count(REDACTED) == 5 * text.count("podLabels") > 0
     # The scan itself still reads the real spec
     assert "microsoft/phi-4" in text and "8192" in text
     assert "secretKeyRef" in text
