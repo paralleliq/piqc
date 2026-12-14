@@ -363,7 +363,7 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
         assert metrics.throughput.generation_tokens_total == 50000
         assert metrics.throughput.generation_tokens_per_second is None
         assert metrics.throughput.prompt_tokens_per_second is None
-        assert metrics.latency.ttft_p95 == 0.095  # no window, lifetime fallback
+        assert metrics.latency.ttft_p95 is None
 
     @patch.object(VLLMAPIClient, "get_health")
     @patch.object(VLLMAPIClient, "get_models")
@@ -387,7 +387,54 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 1000
         metrics = client.get_runtime_metrics()
 
         assert metrics.throughput.generation_tokens_per_second == 0.0
-        assert metrics.latency.ttft_p95 == 0.095  # no window, lifetime fallback
+        assert metrics.latency.ttft_p95 is None
+
+    def _populate_window(self, first: str, second: str) -> VLLMRuntimeMetrics:
+        client = VLLMAPIClient("http://localhost:8000")
+        parser = PrometheusMetricsParser()
+        metrics = VLLMRuntimeMetrics()
+        client._populate_metrics(metrics, parser.parse(second), parser.parse(first), 5.0)
+        return metrics
+
+    # 40 requests since pod start, all between 120 s and 240 s: lifetime e2e
+    # p95 is 234 s.
+    LONG_REQUESTS = """
+vllm:num_requests_running 0
+vllm:request_success_total{finished_reason="stop"} 40
+vllm:time_to_first_token_seconds_bucket{le="0.5"} 40
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 40
+vllm:inter_token_latency_seconds_bucket{le="0.2"} 40
+vllm:inter_token_latency_seconds_bucket{le="+Inf"} 40
+vllm:e2e_request_latency_seconds_bucket{le="120.0"} 0
+vllm:e2e_request_latency_seconds_bucket{le="240.0"} 40
+vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 40
+"""
+
+    def test_idle_server_reports_no_latency_at_all(self) -> None:
+        """Nothing finished in the window: no percentile since pod start is
+        shown as if it were current (#98)."""
+        lifetime = PrometheusMetricsParser().parse(self.LONG_REQUESTS)
+        assert lifetime["vllm:e2e_request_latency_seconds_percentiles"]["p95"] == pytest.approx(234.0)
+
+        metrics = self._populate_window(self.LONG_REQUESTS, self.LONG_REQUESTS)
+
+        assert metrics.requests.requests_finished_in_window == 0
+        assert vars(metrics.latency) == dict.fromkeys(vars(metrics.latency))
+
+    def test_first_tokens_without_a_finished_request(self) -> None:
+        """Long requests: one started in the window, none finished. TTFT has
+        data, e2e doesn't."""
+        second = self.LONG_REQUESTS.replace(
+            'first_token_seconds_bucket{le="0.5"} 40', 'first_token_seconds_bucket{le="0.5"} 41'
+        ).replace(
+            'first_token_seconds_bucket{le="+Inf"} 40', 'first_token_seconds_bucket{le="+Inf"} 41'
+        )
+        metrics = self._populate_window(self.LONG_REQUESTS, second)
+
+        assert metrics.latency.ttft_p95 == pytest.approx(0.475)
+        assert metrics.latency.e2e_p50 is None
+        assert metrics.latency.e2e_p95 is None
+        assert metrics.latency.e2e_p99 is None
 
     @pytest.mark.parametrize("prefix", ["vllm:", "vllm_"])
     @patch("piqc.collectors.vllm_api_client.time.monotonic")
