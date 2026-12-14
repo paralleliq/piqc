@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Security
+- Credentials in the pod spec are redacted before any output file is written. Literal env values (`HF_TOKEN`), flags (`--api-key`), probe headers and passwords in URLs ended up in clear text under `podSpecSnapshot` in the JSON/YAML files and `piqc-facts.json`. They are now `<<REDACTED-SET-THIS-FROM-YOUR-SECRET>>`. Files written by earlier versions still have them, check before sharing one. `--push-url` never sent the snapshot.
+
 ## [1.12.0] - 2026-12-03
 
 This release comes out of a full review of the scanner and the first real-cluster
