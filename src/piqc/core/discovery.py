@@ -14,6 +14,7 @@ from kubernetes.client import ApiClient, V1Pod, V1Container
 
 from piqc.models.modelspec import InferenceDeployment
 from piqc.utils.logger import get_logger
+from piqc.utils.redaction import redact_pod_spec
 
 
 logger = get_logger(__name__)
@@ -713,11 +714,14 @@ class DeploymentDiscovery:
     def _get_pod_spec_snapshot(self, pod: V1Pod) -> Optional[dict]:
         """Serialize the pod's spec in full -- tolerations, volumes,
         nodeSelector, serviceAccountName, full container resource
-        limits/requests, everything. Deliberately the raw spec rather than
+        limits/requests, everything. Deliberately the whole spec rather than
         another hand-picked field list: this is meant to answer "what does
         this workload's config actually look like" for platform-side
         storage/display, independent of which specific facts today's rules
         happen to reference (those stay narrow, computed separately above).
+
+        Credentials in env values, command, args and headers are replaced
+        with a placeholder: the snapshot ends up in the files people share.
 
         Also carries the pod's own labels under "podLabels" -- not part of
         pod.spec itself (sanitize_for_serialization(pod.spec) alone never
@@ -729,6 +733,6 @@ class DeploymentDiscovery:
         """
         if not pod.spec:
             return None
-        snapshot = ApiClient().sanitize_for_serialization(pod.spec)
+        snapshot = redact_pod_spec(ApiClient().sanitize_for_serialization(pod.spec))
         snapshot["podLabels"] = dict(pod.metadata.labels or {}) if pod.metadata else {}
         return snapshot

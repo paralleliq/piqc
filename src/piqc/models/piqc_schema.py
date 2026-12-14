@@ -124,8 +124,8 @@ class WorkloadObject(BaseModel):
     pod_spec_snapshot: Optional[dict[str, Any]] = Field(
         None,
         alias="podSpecSnapshot",
-        description="Full sanitized pod spec as of this scan, for platform-"
-        "side config display/rollback -- not a fact, not used by rules.",
+        description="Full pod spec as of this scan, with credentials replaced "
+        "by a placeholder, for platform-side config display/rollback -- not a fact, not used by rules.",
     )
 
 
