@@ -421,6 +421,17 @@ vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 40
         assert metrics.requests.requests_finished_in_window == 0
         assert vars(metrics.latency) == dict.fromkeys(vars(metrics.latency))
 
+    @pytest.mark.parametrize("keep_lines", [0, 9])
+    def test_first_scrape_cut_short(self, keep_lines: int) -> None:
+        """The e2e histogram is missing, or missing edges, in the first
+        scrape: that isn't a window, every request would count as new."""
+        first = "\n".join(self.LONG_REQUESTS.splitlines()[:keep_lines])
+        metrics = self._populate_window(first, self.LONG_REQUESTS)
+
+        assert metrics.latency.e2e_p50 is None
+        assert metrics.latency.e2e_p95 is None
+        assert metrics.latency.e2e_p99 is None
+
     def test_first_tokens_without_a_finished_request(self) -> None:
         """Long requests: one started in the window, none finished. TTFT has
         data, e2e doesn't."""

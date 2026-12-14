@@ -771,9 +771,10 @@ class VLLMAPIClient:
 
         Diffs each bucket's cumulative count. Returns {} (no data) with a
         single scrape, when nothing was observed in the window (idle, low
-        request rate), or when counts went down (pod restarted between
-        scrapes). Never the percentiles since pod start: at idle those are
-        old values that look current.
+        request rate), when the first scrape lacks the histogram (cut
+        short), or when counts went down (pod restarted between scrapes).
+        Never the percentiles since pod start: at idle those are old values
+        that look current.
         """
         if previous is None:
             return {}
@@ -784,10 +785,11 @@ class VLLMAPIClient:
             prev = previous.get(f'{name}_buckets', {})
             delta = []
             for le in sorted(curr):
-                d = curr[le] - prev.get(le, 0.0)
-                if d < 0:
+                # A missing edge is unknown, not 0: that would count every
+                # request since pod start as new
+                if le not in prev or curr[le] < prev[le]:
                     return {}
-                delta.append((le, d))
+                delta.append((le, curr[le] - prev[le]))
             return self._parser._calculate_percentiles(delta)
         return {}
 
