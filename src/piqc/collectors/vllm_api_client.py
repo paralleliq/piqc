@@ -923,6 +923,7 @@ def discover_vllm_service(
     pod_name: str,
     container_args: Optional[list[str]] = None,
     container: Optional[str] = None,
+    allow_exec: bool = True,
 ) -> Optional[tuple[str, Optional[int]]]:
     """
     Discover vLLM service endpoint for a pod.
@@ -938,6 +939,8 @@ def discover_vllm_service(
         container_args: vLLM container command/args. A --port there is
             tried before the common ports.
         container: Container to exec into (needed on multi-container pods).
+        allow_exec: False (--no-exec) skips the kubectl exec fallback, so
+            only a pod IP reachable over HTTP is found.
 
     Returns:
         Tuple of (access_method, port) where:
@@ -972,6 +975,9 @@ def discover_vllm_service(
 
     except Exception as e:
         logger.debug(f"Direct service discovery failed: {e}")
+
+    if not allow_exec:
+        return None
 
     # Fallback: Use kubectl exec for remote access
     try:
