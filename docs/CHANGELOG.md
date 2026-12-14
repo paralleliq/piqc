@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Fixed
+- `--no-exec` now turns off every pod exec. It only stopped the GPU and CPU collectors; vLLM runtime collection still ran `python3` or `curl` inside the vLLM container when the pod IP wasn't reachable. With `--no-exec`, vLLM metrics now come only from direct HTTP to the pod IP, and a warning says so when that isn't possible.
+
 ## [1.12.0] - 2026-12-03
 
 This release comes out of a full review of the scanner and the first real-cluster
