@@ -773,8 +773,8 @@ class ScanOrchestrator:
                             warnings.append(f"{deployment.name}: vLLM API not available")
                     elif not self.enable_exec:
                         warnings.append(
-                            f"{deployment.name}: no vLLM runtime metrics, /health didn't answer on the "
-                            "pod IP and pod exec is off (--no-exec)"
+                            f"{deployment.name}: no vLLM runtime metrics, vLLM couldn't be reached "
+                            "over the pod IP and pod exec is off (--no-exec)"
                         )
                     else:
                         warnings.append(f"{deployment.name}: Could not discover vLLM service endpoint")

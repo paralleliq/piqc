@@ -1527,6 +1527,9 @@ class PIQCGenerator:
         )
 
         if not runtime_enabled:
-            notes.append("Runtime metrics not collected. Use --collect-runtime for vLLM API metrics.")
+            notes.append(
+                "Runtime metrics not collected: vLLM's API couldn't be read, or "
+                "--no-collect-runtime is set. With --no-exec it is only read over the pod IP."
+            )
 
         return notes if notes else None

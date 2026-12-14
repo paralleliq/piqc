@@ -98,3 +98,16 @@ def test_no_exec_still_reads_vllm_over_http(tmp_path):
     assert '"requestsRunning": 7' in written
     assert "pod exec is off" not in written
     assert "No vLLM runtime metrics" not in click.unstyle(out.output)
+
+
+def test_facts_bundle_note_mentions_no_exec(tmp_path):
+    _, executed, written = _scan(["--no-exec", "--output-piqc"], tmp_path, pod_ip_reachable=False)
+    assert executed == []
+    assert "With --no-exec it is only read over the pod IP" in written
+
+
+def test_server_that_fails_after_the_health_check(tmp_path):
+    with patch.object(VLLMAPIClient, "get_runtime_metrics", side_effect=RuntimeError("boom")):
+        out, executed, _ = _scan(["--no-exec"], tmp_path, pod_ip_reachable=True)
+    assert executed == []
+    assert "vLLM couldn't be read over the pod IP" in " ".join(click.unstyle(out.output).split())

@@ -452,8 +452,8 @@ def scan(
         )
         if unread:
             print_info(
-                f"No vLLM runtime metrics for {unread} deployment(s): /health didn't answer on "
-                "the pod IP, and --no-exec stops piqc from reading it inside the pod"
+                f"No vLLM runtime metrics for {unread} deployment(s): vLLM couldn't be "
+                "read over the pod IP, and --no-exec stops piqc from reading it inside the pod"
             )
 
     # Generate output. Idle GPU nodes and pending GPU pods are waste worth
