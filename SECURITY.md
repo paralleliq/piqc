@@ -133,6 +133,7 @@ When running in remote mode:
 | Read-only cluster access by default | PIQC never modifies cluster state |
 | Pod exec can be turned off | `--no-exec` disables every exec for sensitive environments |
 | No network egress from scan results | Output is local only — nothing is sent to external services |
+| Live prices are opt-in | `--live-prices` downloads a public price list from GitHub, the same file for everyone; the request carries nothing about the cluster |
 | No credentials stored | PIQC uses kubeconfig or in-cluster ServiceAccount — no secrets are persisted |
 
 ---

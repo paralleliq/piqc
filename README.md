@@ -308,6 +308,7 @@ piqc scan [OPTIONS]
 |--------|---------|-------------|
 | `--collect-runtime` / `--no-collect-runtime` | on | Collect runtime metrics via vLLM API |
 | `--no-exec` | `false` | Never exec into pods. Skips GPU and CPU metrics; vLLM metrics are only read if the pod IP is reachable over HTTP (in-cluster) |
+| `--live-prices` | `false` | Use today's GPU prices, on-demand and spot, instead of the built-in table. Downloads the price list of the [United Compute GPU Price Tracker](https://unitedcompute.ai/gpu-price-tracker) (CC BY 4.0) from GitHub and matches it locally, so nothing about your cluster is sent. AWS, GCP and Azure nodes get the price of their instance type and region, other nodes the market median of their GPU. Anything without a match keeps the built-in price, and the cost summary says so. `--gpu-cost` still wins |
 | `--contribute-benchmarks` | `false` | Contribute anonymized GPU/model performance data to the Paralleliq benchmark dataset |
 | `--coverage` | `false` | Also report what GPU infra, serving framework, and observability tooling this scan could see in your cluster. With `--format json`/`yaml` it is written to `coverage.json`/`coverage.yaml` in the output directory |
 

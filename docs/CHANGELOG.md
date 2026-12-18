@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Added
+- `--live-prices` uses today's GPU prices, on-demand and spot, from the [United Compute GPU Price Tracker](https://unitedcompute.ai/gpu-price-tracker) (CC BY 4.0) instead of the built-in table. Spot nodes get the spot price of their instance instead of the on-demand rate as an upper bound. Off by default because it downloads a file from GitHub; without a match or a connection the built-in prices are used and the output says so. (#94)
+
 ### Fixed
 - The Prometheus coverage check finds ServiceMonitors again. It called a Kubernetes client method that doesn't exist in the pinned version (30.1.0), and the error was swallowed, so every cluster reported "vLLM → Prometheus: 0/N matched". (#95)
 - When piqc can't list ServiceMonitors (no permission, API error), the coverage report says scrape coverage is unknown instead of "0/N matched". A cluster without Prometheus Operator still counts as none. `rbac/clusterrole.yaml` now grants list on ServiceMonitors, like `deploy/rbac.yaml` and the Helm chart.
