@@ -19,6 +19,7 @@ DCGM versions, or profiling disabled in config) all degrade to "no facts,"
 never a guess and never a scan-blocking error.
 """
 
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -44,9 +45,16 @@ _SCRAPE_CONNECT_TIMEOUT_SECONDS = 3
 # DCGM profiling field names -- ratios in [0, 1] in the exporter's own
 # output, converted to percentages here to match this codebase's other
 # *Pct fact conventions (obs.gpu.utilAvgPct, etc.).
-_TENSOR_ACTIVE_METRIC = "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE"
-_DRAM_ACTIVE_METRIC = "DCGM_FI_PROF_DRAM_ACTIVE"
-_SM_ACTIVE_METRIC = "DCGM_FI_PROF_SM_ACTIVE"
+_TENSOR_ACTIVE_METRIC = "DCGM_FI_PROF_TENSOR_UTIL_RATIO"
+_DRAM_ACTIVE_METRIC = "DCGM_FI_PROF_DRAM_UTIL_RATIO"
+_SM_ACTIVE_METRIC = "DCGM_FI_PROF_SM_UTIL_RATIO"
+
+# Names before dcgm-exporter 4.9.0 -> the ones above. Same fields and units.
+_RENAMED_METRICS = {
+    "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE": _TENSOR_ACTIVE_METRIC,
+    "DCGM_FI_PROF_DRAM_ACTIVE": _DRAM_ACTIVE_METRIC,
+    "DCGM_FI_PROF_SM_ACTIVE": _SM_ACTIVE_METRIC,
+}
 
 
 # Labels DCGM Exporter adds to each GPU's samples in Kubernetes mode,
@@ -183,9 +191,14 @@ class DCGMCollector:
         pods = set(pod_names)
         samples: dict[str, list[float]] = {}
         for text in metrics_texts:
+            # Old names this exporter also sends under the new one: skip them
+            duplicated = {
+                old for old, new in _RENAMED_METRICS.items()
+                if re.search(rf"^{new}\{{", text, re.MULTILINE)
+            }
             for line in text.splitlines():
                 match = self._parser.METRIC_LINE_PATTERN.match(line.strip())
-                if not match:
+                if not match or match.group("name") in duplicated:
                     continue
                 labels = dict(self._parser.LABEL_PATTERN.findall(match.group("labels") or ""))
                 pod = next((labels[k] for k in _POD_LABELS if labels.get(k)), None)
@@ -196,7 +209,8 @@ class DCGMCollector:
                     value = float(match.group("value"))
                 except ValueError:
                     continue
-                samples.setdefault(match.group("name"), []).append(value)
+                name = _RENAMED_METRICS.get(match.group("name"), match.group("name"))
+                samples.setdefault(name, []).append(value)
 
         tensor_active = self._average(samples.get(_TENSOR_ACTIVE_METRIC))
         dram_active = self._average(samples.get(_DRAM_ACTIVE_METRIC))
