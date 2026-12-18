@@ -242,6 +242,21 @@ class TestDCGMCollector:
         assert result.tensor_active_pct is None
         assert result.dram_active_pct is None
 
+    def test_collect_reads_the_dcgm_exporter_4_9_names(self) -> None:
+        """dcgm-exporter 4.9.0 renamed the profiling metrics."""
+        labels = '{gpu="0",UUID="a",pod="vllm-abc",namespace="inference"}'
+        text = (
+            f"DCGM_FI_PROF_TENSOR_UTIL_RATIO{labels} 0.8\n"
+            f"DCGM_FI_PROF_DRAM_UTIL_RATIO{labels} 0.3\n"
+            f"DCGM_FI_PROF_SM_UTIL_RATIO{labels} 0.9\n"
+        )
+
+        result = DCGMCollector().collect([text], "inference", ["vllm-abc"])
+
+        assert result == DCGMProfilingMetrics(
+            available=True, tensor_active_pct=80.0, dram_active_pct=30.0, sm_active_pct=90.0
+        )
+
     def test_collect_with_no_scrapes(self) -> None:
         assert DCGMCollector().collect([], "inference", ["vllm-abc"]) == DCGMProfilingMetrics(available=False)
 

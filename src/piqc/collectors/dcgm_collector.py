@@ -43,10 +43,11 @@ _SCRAPE_CONNECT_TIMEOUT_SECONDS = 3
 
 # DCGM profiling field names -- ratios in [0, 1] in the exporter's own
 # output, converted to percentages here to match this codebase's other
-# *Pct fact conventions (obs.gpu.utilAvgPct, etc.).
-_TENSOR_ACTIVE_METRIC = "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE"
-_DRAM_ACTIVE_METRIC = "DCGM_FI_PROF_DRAM_ACTIVE"
-_SM_ACTIVE_METRIC = "DCGM_FI_PROF_SM_ACTIVE"
+# *Pct fact conventions (obs.gpu.utilAvgPct, etc.). dcgm-exporter 4.9.0
+# exports them under new names (first in each pair), same fields and units.
+_TENSOR_ACTIVE_METRICS = ("DCGM_FI_PROF_TENSOR_UTIL_RATIO", "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE")
+_DRAM_ACTIVE_METRICS = ("DCGM_FI_PROF_DRAM_UTIL_RATIO", "DCGM_FI_PROF_DRAM_ACTIVE")
+_SM_ACTIVE_METRICS = ("DCGM_FI_PROF_SM_UTIL_RATIO", "DCGM_FI_PROF_SM_ACTIVE")
 
 
 # Labels DCGM Exporter adds to each GPU's samples in Kubernetes mode,
@@ -198,9 +199,9 @@ class DCGMCollector:
                     continue
                 samples.setdefault(match.group("name"), []).append(value)
 
-        tensor_active = self._average(samples.get(_TENSOR_ACTIVE_METRIC))
-        dram_active = self._average(samples.get(_DRAM_ACTIVE_METRIC))
-        sm_active = self._average(samples.get(_SM_ACTIVE_METRIC))
+        tensor_active = self._average(samples, _TENSOR_ACTIVE_METRICS)
+        dram_active = self._average(samples, _DRAM_ACTIVE_METRICS)
+        sm_active = self._average(samples, _SM_ACTIVE_METRICS)
 
         if tensor_active is None and dram_active is None and sm_active is None:
             return DCGMProfilingMetrics(available=False)
@@ -212,9 +213,11 @@ class DCGMCollector:
             sm_active_pct=sm_active,
         )
 
-    def _average(self, samples: Optional[list[float]]) -> Optional[float]:
+    def _average(self, samples: dict[str, list[float]], names: tuple[str, ...]) -> Optional[float]:
         """Average one metric's per-GPU samples, converting DCGM's [0, 1]
-        ratio convention to a percentage."""
-        if not samples:
+        ratio convention to a percentage. `names` are the metric's names,
+        newest first; the first one exported is used."""
+        values = next((samples[name] for name in names if samples.get(name)), None)
+        if not values:
             return None
-        return round(100.0 * (sum(samples) / len(samples)), 1)
+        return round(100.0 * (sum(values) / len(values)), 1)
