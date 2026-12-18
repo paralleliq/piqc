@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from kubernetes.client import V1Node
+
 from piqc import __version__
 from piqc.collectors.config_collector import ConfigCollector
 from piqc.collectors.cpu_collector import CPUCollector
@@ -49,6 +51,7 @@ from piqc.models.modelspec import (
 )
 from piqc.parsers.vllm_parser import VLLMParser
 from piqc.utils.exceptions import CPUMetricsUnavailableError, GPUMetricsUnavailableError
+from piqc.pricing import LivePrices
 from piqc.utils.logger import get_logger
 from piqc.utils.redaction import redact_pod_spec, redact_text
 
@@ -67,6 +70,8 @@ class UnallocatedNodeInfo:
     unallocated_gpus: int
     # "spot" | "on-demand" from node labels; None when the labels don't say.
     capacity_type: Optional[str] = None
+    # Live $/GPU/hr (--live-prices); None means use the built-in table.
+    gpu_price: Optional[float] = None
 
 
 @dataclass
@@ -106,6 +111,8 @@ class FragmentedNodeInfo:
     min_model_gpus_needed: int  # smallest GPU footprint seen in the cluster
     # "spot" | "on-demand" from node labels; None when the labels don't say.
     capacity_type: Optional[str] = None
+    # Live $/GPU/hr (--live-prices); None means use the built-in table.
+    gpu_price: Optional[float] = None
 
 
 @dataclass
@@ -124,6 +131,9 @@ class WorkloadPlacement:
     # "on-demand" if all of them run on nodes known to be on-demand, else
     # None (a node couldn't be looked up or its labels don't say).
     capacity_type: Optional[str] = None
+    # Live $/GPU/hr averaged over the pods' nodes (--live-prices). None if any
+    # of them has no live price: use the built-in table.
+    gpu_price: Optional[float] = None
 
 
 # Capacity labels and the values that mean spot / on-demand. Values are
@@ -258,6 +268,7 @@ class ScanOrchestrator:
         enable_coverage: bool = False,
         workers: int = 5,
         timeout: int = 30,
+        prices: Optional[LivePrices] = None,
     ) -> None:
         """
         Initialize the orchestrator.
@@ -274,6 +285,7 @@ class ScanOrchestrator:
                 checks beyond the normal scan; off by default.
             workers: Number of parallel workers for scanning.
             timeout: Timeout for individual operations.
+            prices: Live GPU prices. None uses the built-in table.
         """
         self.k8s_client = k8s_client
         self.enable_exec = enable_exec
@@ -282,6 +294,7 @@ class ScanOrchestrator:
         self.enable_coverage = enable_coverage
         self.workers = workers
         self.timeout = timeout
+        self.prices = prices
 
         # Initialize components
         self.discovery = DeploymentDiscovery()
@@ -902,6 +915,15 @@ class ScanOrchestrator:
             for m in metrics
         ]
 
+    def _node_gpu_price(self, node: V1Node) -> Optional[float]:
+        """Live $/GPU/hr of a node, or None if it isn't known."""
+        if self.prices is None:
+            return None
+        labels = node.metadata.labels or {}
+        return self.prices.price(
+            detect_cloud_provider([node]), labels, capacity_type_from_labels(labels)
+        )
+
     def _analyze_workload_placement(
         self, deployments: list[InferenceDeployment]
     ) -> dict[str, WorkloadPlacement]:
@@ -943,11 +965,13 @@ class ScanOrchestrator:
 
         node_gpu_totals: dict[str, int] = {}
         node_capacity_types: dict[str, Optional[str]] = {}
+        node_prices: dict[str, Optional[float]] = {}
         for node in nodes:
             if node.metadata and node.metadata.name:
                 node_capacity_types[node.metadata.name] = capacity_type_from_labels(
                     node.metadata.labels
                 )
+                node_prices[node.metadata.name] = self._node_gpu_price(node)
             if not node.status or not node.status.allocatable:
                 continue
             total_gpus = int(node.status.allocatable.get("nvidia.com/gpu", "0"))
@@ -981,10 +1005,18 @@ class ScanOrchestrator:
             elif capacity_types == {"on-demand"}:
                 capacity_type = "on-demand"
 
+            pod_prices = [node_prices.get(n) for n in node_names]
+            known_prices = [p for p in pod_prices if p is not None]
+
             placements[f"{deployment.namespace}/{deployment.name}"] = WorkloadPlacement(
                 node_count=len(set(node_names)),
                 node_gpu_count=node_gpu_totals.get(most_common_node),
                 capacity_type=capacity_type,
+                gpu_price=(
+                    sum(known_prices) / len(known_prices)
+                    if len(known_prices) == len(pod_prices)
+                    else None
+                ),
             )
 
         return placements
@@ -1067,6 +1099,7 @@ class ScanOrchestrator:
                         allocated_gpus=allocated,
                         unallocated_gpus=free,
                         capacity_type=capacity_type_from_labels(labels),
+                        gpu_price=self._node_gpu_price(node),
                     )
                 )
 
@@ -1148,6 +1181,7 @@ class ScanOrchestrator:
                         stranded_gpus=node.unallocated_gpus,
                         min_model_gpus_needed=min_model_gpus,
                         capacity_type=node.capacity_type,
+                        gpu_price=node.gpu_price,
                     )
                 )
                 logger.debug(
