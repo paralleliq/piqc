@@ -12,7 +12,11 @@ from click.testing import CliRunner
 from rich.console import Console
 
 from piqc.cli import commands
-from piqc.collectors.vllm_api_client import VLLMRuntimeMetrics
+from piqc.collectors.vllm_api_client import (
+    KubectlExecVLLMClient,
+    VLLMAPIClient,
+    VLLMRuntimeMetrics,
+)
 from piqc.core.orchestrator import ScanOrchestrator, ScanResult, UnallocatedNodeInfo
 from piqc.generators.table_generator import TableGenerator
 from piqc.models.coverage import CoverageCheck, CoverageReport
@@ -153,3 +157,21 @@ class TestMetricsWindowFlag:
             client_cls.return_value.get_runtime_metrics.return_value = VLLMRuntimeMetrics()
             orch._generate_modelspec(deployment, ScanResult())
         assert client_cls.call_args.kwargs["scrape_interval"] == 60
+
+    @pytest.mark.parametrize(
+        "client",
+        [
+            VLLMAPIClient("http://10.0.0.1:8000", scrape_interval=60),
+            KubectlExecVLLMClient(MagicMock(), "ai", "vllm-abc", scrape_interval=60),
+        ],
+        ids=["http", "kubectl-exec"],
+    )
+    def test_both_clients_wait_the_window_between_scrapes(self, client):
+        calls = []
+        with patch.object(client, "get_health", return_value=True), \
+                patch.object(client, "get_models", return_value=[]), \
+                patch.object(client, "get_version", return_value=None), \
+                patch.object(client, "get_metrics_raw", side_effect=lambda: calls.append("scrape") or ""), \
+                patch("piqc.collectors.vllm_api_client.time.sleep", side_effect=calls.append):
+            client.get_runtime_metrics()
+        assert calls == ["scrape", 60, "scrape"]
