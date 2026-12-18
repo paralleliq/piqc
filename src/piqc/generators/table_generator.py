@@ -751,8 +751,9 @@ class TableGenerator:
                 f"\n  [dim]Pass --gpu-cost / --node-cost with your spot rate for a closer estimate.[/dim]"
             )
 
-        if self.prices_updated_at is not None:
-            lines.extend(self._live_price_notes(modelspecs, unallocated_nodes or []))
+        if self.prices_updated_at is not None and gpu_cost_override is None:
+            priced_nodes = (unallocated_nodes or []) if node_cost_override is None else []
+            lines.extend(self._live_price_notes(modelspecs, priced_nodes))
 
         if missing_util > 0:
             lines.append(

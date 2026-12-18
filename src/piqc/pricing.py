@@ -8,6 +8,7 @@ the prices are shown.
 
 import csv
 import math
+import time
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Optional
@@ -22,6 +23,9 @@ ATTRIBUTION_URL = "https://unitedcompute.ai/gpu-price-tracker"
 
 # The list is published daily; an older one means publishing stopped.
 MAX_AGE = timedelta(days=3)
+
+# About 2 MB today.
+MAX_BYTES = 20_000_000
 
 # A market median over fewer clouds than this isn't a market price.
 MIN_CLOUDS_FOR_MEDIAN = 3
@@ -124,8 +128,16 @@ class LivePrices:
 
 
 def fetch_live_prices(timeout: int = 30) -> LivePrices:
-    """Download today's price list. Raises on a network error or a list
-    that can't be used."""
-    response = requests.get(PRICES_URL, timeout=timeout)
-    response.raise_for_status()
-    return LivePrices(response.text)
+    """Download today's price list, in at most about `timeout` seconds. Raises
+    on a network error or a list that can't be used."""
+    deadline = time.monotonic() + timeout
+    body = bytearray()
+    with requests.get(PRICES_URL, timeout=timeout, stream=True) as response:
+        response.raise_for_status()
+        for chunk in response.iter_content(chunk_size=16 * 1024):
+            body += chunk
+            if len(body) > MAX_BYTES:
+                raise ValueError(f"price list is too big (over {MAX_BYTES // 1_000_000} MB)")
+            if time.monotonic() > deadline:
+                raise requests.Timeout(f"price list took over {timeout} s to download")
+    return LivePrices(body.decode("utf-8"))
