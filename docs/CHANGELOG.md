@@ -11,6 +11,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 ### Fixed
 - TTFT, TPOT and end-to-end latency percentiles are left out when no request was measured between the two `/metrics` scrapes (idle, cool-down, or the second scrape failed). They used to fall back to the percentiles since the pod started, so an idle server showed old latency as if it were current. `obs.tpot.p95Ms` and `obs.requestLatency.p95Ms`/`p99Ms` are missing from the facts bundle in that case. (#98)
 
+### Security
+- Credentials in the pod spec are redacted before any output file is written. Literal env values (`HF_TOKEN`), flags (`--api-key`), probe headers and passwords in URLs ended up in clear text under `podSpecSnapshot` in the JSON/YAML files and `piqc-facts.json`, and a password in a `--model` URL also ended up in the `model.name` fact. They are now `<<REDACTED-SET-THIS-FROM-YOUR-SECRET>>`. Files written by earlier versions still have them, check before sharing one. `--push-url` never sent the snapshot, but it did send `model.name`.
+
 ## [1.12.0] - 2026-12-03
 
 This release comes out of a full review of the scanner and the first real-cluster

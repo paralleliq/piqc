@@ -50,6 +50,7 @@ from piqc.models.modelspec import (
 from piqc.parsers.vllm_parser import VLLMParser
 from piqc.utils.exceptions import CPUMetricsUnavailableError, GPUMetricsUnavailableError
 from piqc.utils.logger import get_logger
+from piqc.utils.redaction import redact_pod_spec, redact_text
 
 
 logger = get_logger(__name__)
@@ -737,7 +738,7 @@ class ScanOrchestrator:
                             runtime_state = RuntimeState(
                                 collection_method=collection_method,
                                 vllm=VLLMRuntimeState(
-                                    loaded_model=vllm_metrics.loaded_model,
+                                    loaded_model=redact_text(vllm_metrics.loaded_model or "") or None,
                                     requests_running=vllm_metrics.requests.running,
                                     requests_waiting=vllm_metrics.requests.waiting,
                                     requests_swapped=vllm_metrics.requests.swapped,
@@ -807,7 +808,7 @@ class ScanOrchestrator:
             metadata=MetadataInfo(
                 name=deployment.name,
                 namespace=deployment.namespace,
-                labels=deployment.labels,
+                labels=redact_pod_spec(deployment.labels),
                 annotations={},
                 collection_timestamp=datetime.utcnow().isoformat() + "Z",
                 collector_version=__version__,

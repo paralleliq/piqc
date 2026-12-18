@@ -10,6 +10,7 @@ from typing import Optional
 from piqc.collectors.vllm_collector import VLLMConfig, extract_model_source
 from piqc.models.modelspec import ModelInfo, InferenceConfig
 from piqc.utils.logger import get_logger
+from piqc.utils.redaction import redact_text
 
 
 logger = get_logger(__name__)
@@ -88,11 +89,15 @@ class VLLMParser:
         else:
             identification_method = "inferred"
         
+        # The model can be a URL with a password or a signed query string
         return ModelInfo(
-            name=model_name,
-            served_name=vllm_config.served_model_name,
+            name=redact_text(model_name) if model_name else model_name,
+            served_name=(
+                redact_text(vllm_config.served_model_name)
+                if vllm_config.served_model_name else vllm_config.served_model_name
+            ),
             source=source,
-            source_path=source_path,
+            source_path=redact_text(source_path) if source_path else source_path,
             architecture=architecture,
             parameters=parameters,
             confidence=vllm_config.confidence,

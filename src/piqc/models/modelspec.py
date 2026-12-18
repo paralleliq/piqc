@@ -278,8 +278,9 @@ class KubernetesMetadata(BaseModel):
     pod_spec_snapshot: Optional[dict[str, Any]] = Field(
         None,
         alias="podSpecSnapshot",
-        description="Full sanitized pod spec (tolerations, volumes, "
-        "nodeSelector, serviceAccountName, resource limits) as of this scan "
+        description="Full pod spec (tolerations, volumes, "
+        "nodeSelector, serviceAccountName, resource limits) as of this scan, "
+        "with credentials replaced by a placeholder "
         "-- for platform-side config display/rollback, not used by any fact "
         "or rule.",
     )
@@ -584,5 +585,5 @@ class InferenceDeployment(BaseModel):
     # Full spec, separate from the narrow fields above -- see
     # DeploymentDiscovery._get_pod_spec_snapshot for what it contains.
     pod_spec_snapshot: Optional[dict[str, Any]] = Field(
-        None, description="Full sanitized pod spec as of this scan"
+        None, description="Full pod spec as of this scan, credentials redacted"
     )
