@@ -415,6 +415,15 @@ class TestCollectSharedGpu:
         two_gpus = _gpu_samples("0", 0.4) + _gpu_samples("1", 0.9)
         assert DCGMCollector().collect_shared_gpu([_gpu_samples("0", 0.4), two_gpus]).available is False
 
+    def test_metric_missing_on_one_node_is_unknown(self) -> None:
+        dram = 'DCGM_FI_PROF_DRAM_ACTIVE{gpu="0",UUID="GPU-0"} 0.3\n'
+        result = DCGMCollector().collect_shared_gpu([_gpu_samples("0", 0.4) + dram, _gpu_samples("0", 0.6)])
+        assert result == DCGMProfilingMetrics(available=True, sm_active_pct=50.0)
+
+    def test_new_names_win_when_a_scrape_has_both(self) -> None:
+        text = _gpu_samples("0", 0.2) + 'DCGM_FI_PROF_SM_UTIL_RATIO{gpu="0",UUID="GPU-0"} 0.8\n'
+        assert DCGMCollector().collect_shared_gpu([text]).sm_active_pct == 80.0
+
     def test_mig_instances_are_unknown(self) -> None:
         text = _gpu_samples("0", 0.4, ',GPU_I_ID="1",GPU_I_PROFILE="1g.10gb"')
         assert DCGMCollector().collect_shared_gpu([text]).available is False

@@ -206,20 +206,28 @@ class DCGMCollector:
         requesting it, so no sample carries its pod's label. Takes one scrape
         per node the workload runs on. Only nodes with a single GPU count: on
         the others nothing says which GPU the workload is on. Unavailable if
-        any scraped node can't be used (several GPUs, or split into MIG instances)."""
+        any node can't be used (several GPUs, or split into MIG instances), and
+        a metric is left out unless every node has it."""
         samples: dict[str, list[float]] = {}
+        names_per_node: list[set[str]] = []
         for text in metrics_texts:
             gpus = set()
+            names = set()
             for name, labels, value in self._samples(text):
                 if "gpu" not in labels:
                     continue
                 if labels.get("GPU_I_ID"):
                     return DCGMProfilingMetrics(available=False)
                 gpus.add(labels["gpu"])
+                names.add(name)
                 samples.setdefault(name, []).append(value)
             if len(gpus) != 1:
                 return DCGMProfilingMetrics(available=False)
-        return self._to_metrics(samples)
+            names_per_node.append(names)
+        return self._to_metrics({
+            name: values for name, values in samples.items()
+            if all(name in names for names in names_per_node)
+        })
 
     def _samples(self, text: str) -> Iterator[tuple[str, dict[str, str], float]]:
         """(name, labels, value) of every sample in a /metrics text, under the
