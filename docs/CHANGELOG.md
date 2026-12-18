@@ -9,6 +9,7 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 ## [Unreleased]
 
 ### Fixed
+- TTFT, TPOT and end-to-end latency percentiles are left out when no request was measured between the two `/metrics` scrapes (idle, cool-down, or the second scrape failed). They used to fall back to the percentiles since the pod started, so an idle server showed old latency as if it were current. `obs.tpot.p95Ms` and `obs.requestLatency.p95Ms`/`p99Ms` are missing from the facts bundle in that case. (#98)
 - `--no-exec` now turns off every pod exec. It only stopped the GPU and CPU collectors; vLLM runtime collection still ran `python3` or `curl` inside the vLLM container when the pod IP wasn't reachable. With `--no-exec`, vLLM metrics now come only from direct HTTP to the pod IP, and a warning says so when that isn't possible.
 
 ## [1.12.0] - 2026-12-03
