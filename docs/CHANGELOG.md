@@ -9,7 +9,7 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 ## [Unreleased]
 
 ### Added
-- `--metrics-window SECONDS` (or `PIQC_METRICS_WINDOW`) sets the time between the two `/metrics` scrapes that rates and latency percentiles cover. The default stays 5 s, which is too short when requests take minutes: only 1 or 2 finish in the window. (#97)
+- `--metrics-window SECONDS` (or `PIQC_METRICS_WINDOW`, or `metricsWindow` in the helm chart) sets the time between the two `/metrics` scrapes that rates and latency percentiles cover. The default stays 5 s, which is too short when requests take minutes: only 1 or 2 finish in the window. (#97)
 
 ### Changed
 - `obs.requestLatency.p95Ms` has LOW confidence when fewer than 20 requests finished in the window, and `p99Ms` when fewer than 100. (#97)

@@ -40,6 +40,12 @@ schedule: "0 6 * * *"
 # activeDeadlineSeconds below for realistic fleet sizes.
 collectRuntime: true
 
+# Seconds between the two /metrics scrapes that rates and latency percentiles
+# cover. Use more (e.g. 60) when requests take longer than a few seconds, and
+# raise activeDeadlineSeconds below: every deployment waits this long, 10 at
+# a time.
+metricsWindow: 5
+
 job:
   ttlSecondsAfterFinished: 600
   activeDeadlineSeconds: 120

@@ -307,7 +307,7 @@ piqc scan [OPTIONS]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--collect-runtime` / `--no-collect-runtime` | on | Collect runtime metrics via vLLM API |
-| `--metrics-window SECONDS` | `5` | How long to watch `/metrics` for rates and latency percentiles. Use more (e.g. `60`) when requests take longer than a few seconds. Also `PIQC_METRICS_WINDOW`. Each deployment waits this long, `--workers` at a time, so raise `activeDeadlineSeconds` (120 in the scan Job, CronJob and helm chart) to match |
+| `--metrics-window SECONDS` | `5` | How long to watch `/metrics` for rates and latency percentiles. Use more (e.g. `60`) when requests take longer than a few seconds. Also `PIQC_METRICS_WINDOW`, or `metricsWindow` in the helm chart. Each deployment waits this long, `--workers` at a time, so raise `activeDeadlineSeconds` (120 in the scan Job, CronJob and helm chart) to match |
 | `--no-exec` | `false` | Never exec into pods. Skips GPU and CPU metrics; vLLM metrics are only read if the pod IP is reachable over HTTP (in-cluster) |
 | `--contribute-benchmarks` | `false` | Contribute anonymized GPU/model performance data to the Paralleliq benchmark dataset |
 | `--coverage` | `false` | Also report what GPU infra, serving framework, and observability tooling this scan could see in your cluster. With `--format json`/`yaml` it is written to `coverage.json`/`coverage.yaml` in the output directory |
