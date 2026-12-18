@@ -128,7 +128,7 @@ rbac/
 | Resource | Verbs | Purpose |
 |---|---|---|
 | `pods` | `get`, `list` | Discover inference workloads |
-| `pods/exec` | `create` | Run `nvidia-smi` for GPU metrics |
+| `pods/exec` | `create` | Read GPU, CPU and vLLM metrics from inside the pods. Not used with `--no-exec` |
 | `pods/log` | `get` | Enhanced framework detection via logs |
 | `namespaces` | `get`, `list` | Multi-namespace scanning |
 | `deployments` | `get`, `list` | Deployment metadata extraction |

@@ -16,7 +16,7 @@ rules:
     resources: ["pods/log"]
     verbs: ["get"]
   
-  # Core API - Pod exec (required for GPU metrics)
+  # Core API - Pod exec (GPU, CPU and vLLM metrics; not used with --no-exec)
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create", "get"]

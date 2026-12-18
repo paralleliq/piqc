@@ -264,7 +264,8 @@ class ScanOrchestrator:
 
         Args:
             k8s_client: Kubernetes client instance.
-            enable_exec: Whether to enable pod exec for GPU metrics.
+            enable_exec: Whether piqc may exec into pods at all: nvidia-smi,
+                CPU stats, and the vLLM API when its pod IP isn't reachable.
             enable_logs: Whether to enable log reading.
             enable_runtime_collection: Whether to collect runtime metrics via vLLM API.
             enable_coverage: Whether to also produce a coverage report — what
@@ -709,6 +710,7 @@ class ScanOrchestrator:
                         pod_name,
                         container_args=deployment.container_args,
                         container=deployment.container_name,
+                        allow_exec=self.enable_exec,
                     )
                     if service_info:
                         access_method, port = service_info
@@ -770,6 +772,11 @@ class ScanOrchestrator:
                             )
                         else:
                             warnings.append(f"{deployment.name}: vLLM API not available")
+                    elif not self.enable_exec:
+                        warnings.append(
+                            f"{deployment.name}: no vLLM runtime metrics, vLLM couldn't be reached "
+                            "over the pod IP and pod exec is off (--no-exec)"
+                        )
                     else:
                         warnings.append(f"{deployment.name}: Could not discover vLLM service endpoint")
                 except Exception as e:

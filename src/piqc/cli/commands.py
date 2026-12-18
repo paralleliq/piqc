@@ -195,7 +195,7 @@ def main() -> None:
     "--no-exec",
     is_flag=True,
     default=False,
-    help="Disable pod exec (skip GPU metrics collection)",
+    help="Never exec into pods. Skips GPU and CPU metrics; vLLM metrics are only read if the pod IP is reachable over HTTP.",
 )
 @click.option(
     "--coverage",
@@ -444,6 +444,18 @@ def scan(
             console.print(f"       ... and {len(result.warnings) - 10} more")
         console.print()
     
+    if no_exec and orchestrator.enable_runtime_collection:
+        unread = sum(
+            1 for spec in result.modelspecs
+            if spec.engine.name == "vllm"
+            and not (spec.runtime_state and spec.runtime_state.vllm)
+        )
+        if unread:
+            print_info(
+                f"No vLLM runtime metrics for {unread} deployment(s): vLLM couldn't be "
+                "read over the pod IP, and --no-exec stops piqc from reading it inside the pod"
+            )
+
     # Generate output. Idle GPU nodes and pending GPU pods are waste worth
     # reporting and bundling even when no inference deployment is running.
     has_gpu_findings = bool(result.unallocated_nodes or result.pending_gpu_pods)
