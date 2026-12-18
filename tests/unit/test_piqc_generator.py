@@ -865,15 +865,23 @@ class TestRuntimeMetrics:
         assert facts["obs.rps.avg"]["dataConfidence"] == "low"
 
     def test_request_latency_low_confidence_with_few_completions(self) -> None:
-        """End-to-end percentiles from fewer than MIN_COMPLETIONS_IN_WINDOW
-        requests are LOW; TPOT has a sample per token, so it stays MEDIUM (#97)."""
-        for finished, expected in ((2, "low"), (None, "low"), (5, "medium")):
+        """p95 needs 20 finished requests and p99 needs 100, below that the
+        percentile is just the slowest request: LOW. TPOT has a sample per
+        token, so it stays MEDIUM (#97)."""
+        for finished, p95, p99 in (
+            (None, "low", "low"),
+            (5, "low", "low"),
+            (19, "low", "low"),
+            (20, "medium", "low"),
+            (99, "medium", "low"),
+            (100, "medium", "medium"),
+        ):
             facts = self._facts(create_test_modelspec(
                 include_runtime=True, requests_finished_in_window=finished,
                 tpot_p95=0.05, e2e_p95=144.0, e2e_p99=155.0))
             assert facts["obs.requestLatency.p95Ms"]["value"] == 144000.0
-            assert facts["obs.requestLatency.p95Ms"]["dataConfidence"] == expected
-            assert facts["obs.requestLatency.p99Ms"]["dataConfidence"] == expected
+            assert facts["obs.requestLatency.p95Ms"]["dataConfidence"] == p95, finished
+            assert facts["obs.requestLatency.p99Ms"]["dataConfidence"] == p99, finished
             assert facts["obs.tpot.p95Ms"]["dataConfidence"] == "medium"
 
     def test_extract_vllm_kv_cache_usage(self) -> None:

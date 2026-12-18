@@ -40,9 +40,14 @@ from piqc.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# obs.rps.avg and obs.requestLatency.* are MEDIUM confidence only when at least
-# this many requests finished in the scrape window; fewer is a coarse figure (LOW).
-MIN_COMPLETIONS_IN_WINDOW = 5
+# obs.rps.avg is MEDIUM confidence only when at least this many requests
+# finished in the scrape window; fewer gives a coarse rate (LOW).
+MIN_COMPLETIONS_FOR_RPS = 5
+
+# Same for obs.requestLatency.*: with fewer requests than this, none is expected
+# above the percentile and it is just the slowest request seen.
+MIN_COMPLETIONS_FOR_P95 = 20
+MIN_COMPLETIONS_FOR_P99 = 100
 
 
 # An image tag that names a version: v0.34.0, 0.34.0, 0.34.0-cu128,
@@ -1014,8 +1019,8 @@ class PIQCGenerator:
             # percentiles are only as good as the number that finished. TPOT
             # above has one sample per generated token, so it doesn't apply there.
             finished = vllm.requests_finished_in_window
-            enough = finished is not None and finished >= MIN_COMPLETIONS_IN_WINDOW
-            e2e_confidence = Confidence.MEDIUM if enough else Confidence.LOW
+            p95_enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_P95
+            p99_enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_P99
 
             # obs.requestLatency.p95Ms (End-to-end latency p95 in milliseconds)
             if vllm.e2e_p95 is not None:
@@ -1025,7 +1030,7 @@ class PIQCGenerator:
                         type=SourceType.HTTP_METRICS,
                         method="GET /metrics",
                     ),
-                    data_confidence=e2e_confidence,
+                    data_confidence=Confidence.MEDIUM if p95_enough else Confidence.LOW,
                     observed_at=vllm.collection_timestamp or self._timestamp,
                     units="ms",
                 )
@@ -1038,7 +1043,7 @@ class PIQCGenerator:
                         type=SourceType.HTTP_METRICS,
                         method="GET /metrics",
                     ),
-                    data_confidence=e2e_confidence,
+                    data_confidence=Confidence.MEDIUM if p99_enough else Confidence.LOW,
                     observed_at=vllm.collection_timestamp or self._timestamp,
                     units="ms",
                 )
@@ -1138,6 +1143,7 @@ class PIQCGenerator:
             in_flight = (vllm.requests_running or 0) + (vllm.requests_waiting or 0)
             if vllm.requests_per_sec is not None and not (finished == 0 and in_flight > 0):
                 idle = finished == 0 and in_flight == 0
+                enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_RPS
                 facts["obs.rps.avg"] = FactValue(
                     value=vllm.requests_per_sec,
                     source=Source(
