@@ -7,6 +7,7 @@ the prices are shown.
 """
 
 import csv
+import math
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Optional
@@ -78,15 +79,16 @@ class LivePrices:
                 if row["fresh"] == "true":
                     self._add(row)
             self.updated_at = datetime.fromisoformat(last_checked.replace("Z", "+00:00"))
-        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            age = datetime.now(timezone.utc) - self.updated_at
+        except (csv.Error, LookupError, TypeError, ValueError, AttributeError) as e:
             raise ValueError(f"unexpected price list format: {e!r}") from e
-        if datetime.now(timezone.utc) - self.updated_at > MAX_AGE:
+        if age > MAX_AGE:
             raise ValueError(f"price list is out of date ({self.updated_at:%Y-%m-%d})")
 
     def _add(self, row: dict[str, str]) -> None:
         # Marketplaces have no list price, only the price you can rent at now.
         price = float(row["list_price_per_hour"] or row["price_per_hour"] or 0)
-        if price <= 0:
+        if row["currency"] != "USD" or not math.isfinite(price) or price <= 0:
             return
         cloud, pricing = row["provider_id"], row["pricing"]
         if cloud in _CLOUDS:

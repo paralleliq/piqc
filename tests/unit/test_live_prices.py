@@ -24,16 +24,19 @@ from tests.unit.test_piqc_generator import create_test_modelspec
 
 HEADER = (
     "offer_id,gpu_id,provider_id,reseller,cloud_type,pricing,"
-    "price_per_hour,list_price_per_hour,checked_at,fresh"
+    "currency,price_per_hour,list_price_per_hour,checked_at,fresh"
 )
 
 
-def _offer(offer_id, gpu_id, pricing, list_price, price="", reseller="false", fresh="true", age_days=0):
+def _offer(
+    offer_id, gpu_id, pricing, list_price, price="", reseller="false", fresh="true", age_days=0,
+    cloud_type="datacenter", currency="USD",
+):
     checked = datetime.now(timezone.utc) - timedelta(days=age_days)
     cloud = offer_id.split("|")[0]
     return (
-        f"{offer_id},{gpu_id},{cloud},{reseller},datacenter,{pricing},"
-        f"{price},{list_price},{checked:%Y-%m-%dT%H:%M:%SZ},{fresh}"
+        f"{offer_id},{gpu_id},{cloud},{reseller},{cloud_type},{pricing},"
+        f"{currency},{price},{list_price},{checked:%Y-%m-%dT%H:%M:%SZ},{fresh}"
     )
 
 
@@ -49,6 +52,7 @@ OFFERS = [
     _offer("nebius|h100-big|default|on_demand", "h100-sxm-80gb", "on_demand", "9.00"),
     _offer("vast|h100|default|on_demand", "h100-sxm-80gb", "on_demand", "", price="2.00"),
     _offer("resold|h100|default|on_demand", "h100-sxm-80gb", "on_demand", "0.10", reseller="true"),
+    _offer("hosts|h100|community|on_demand", "h100-sxm-80gb", "on_demand", "0.20", cloud_type="community"),
     _offer("lambda|b200|default|on_demand", "b200-sxm-180gb", "on_demand", "8.00"),
 ]
 
@@ -79,6 +83,21 @@ class TestLookup:
         assert prices.price("gcp", _labels("g2-standard-4", "europe-west1"), "spot") is None
         assert prices.price("azure", _labels("Standard_NV36adms_A10_v5", "eastus"), "on-demand") is None
 
+    def test_instance_type_label_case_does_not_matter(self):
+        labels = _labels("Standard_NV36adms_A10_v5", "eastus")
+        assert _prices().price("azure", labels, "spot") == 0.60
+
+    @pytest.mark.parametrize("price", ["nan", "inf", "-inf", "0", "-1"])
+    def test_impossible_price_is_ignored(self, price):
+        offer = _offer("gcp|g2-standard-4@us-central1|default|on_demand", "l4-24gb", "on_demand", price)
+        assert _prices(offer).price("gcp", _labels("g2-standard-4", "us-central1"), None) is None
+
+    def test_other_currency_is_ignored(self):
+        offer = _offer(
+            "gcp|g2-standard-4@us-central1|default|on_demand", "l4-24gb", "on_demand", "0.7", currency="EUR"
+        )
+        assert _prices(offer).price("gcp", _labels("g2-standard-4", "us-central1"), None) is None
+
     def test_unknown_instance_is_unknown_not_the_market_median(self):
         labels = _labels("p5.48xlarge", "us-east-1", "NVIDIA-H100-80GB-HBM3")
         assert _prices().price("aws", labels, "on-demand") is None
@@ -90,7 +109,7 @@ class TestLookup:
         "product", ["NVIDIA-H100-80GB-HBM3", "NVIDIA H100 80GB HBM3", "NVIDIA-H100-80GB-HBM3-SHARED"]
     )
     def test_on_prem_gets_the_median_of_each_clouds_cheapest(self, product):
-        # lambda 3, nebius 2.50 (not 9), vast 2 (no list price); the reseller doesn't count
+        # lambda 3, nebius 2.50 (not 9), vast 2 (no list price); the reseller and community hosts don't count
         assert _prices().price("on-prem / other", _labels(product=product), None) == 2.50
 
     @pytest.mark.parametrize(
@@ -110,6 +129,20 @@ class TestPriceList:
     def test_unexpected_content_is_refused(self, text):
         with pytest.raises(ValueError):
             LivePrices(text)
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            _offer("gcp", "l4-24gb", "on_demand", "0.7"),
+            _offer("lambda|x", "l4-24gb", "on_demand", "0.7").replace("Z,", ","),
+            _offer("lambda|" + "x" * 200_000, "l4-24gb", "on_demand", "0.7"),
+            _offer("lambda|x", "l4-24gb", "on_demand", "cheap"),
+        ],
+        ids=["offer_id without parts", "date without timezone", "oversized field", "price not a number"],
+    )
+    def test_malformed_row_is_refused(self, row):
+        with pytest.raises(ValueError, match="unexpected price list format"):
+            _prices(row)
 
     def test_request_says_nothing_about_the_cluster(self):
         with patch("piqc.pricing.requests.get") as get:
