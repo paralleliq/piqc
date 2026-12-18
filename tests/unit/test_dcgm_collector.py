@@ -242,6 +242,39 @@ class TestDCGMCollector:
         assert result.tensor_active_pct is None
         assert result.dram_active_pct is None
 
+    def test_collect_reads_the_dcgm_exporter_4_9_names(self) -> None:
+        """dcgm-exporter 4.9.0 renamed the profiling metrics."""
+        labels = '{gpu="0",UUID="a",pod="vllm-abc",namespace="inference"}'
+        text = (
+            f"DCGM_FI_PROF_TENSOR_UTIL_RATIO{labels} 0.8\n"
+            f"DCGM_FI_PROF_DRAM_UTIL_RATIO{labels} 0.3\n"
+            f"DCGM_FI_PROF_SM_UTIL_RATIO{labels} 0.9\n"
+        )
+
+        result = DCGMCollector().collect([text], "inference", ["vllm-abc"])
+
+        assert result == DCGMProfilingMetrics(
+            available=True, tensor_active_pct=80.0, dram_active_pct=30.0, sm_active_pct=90.0
+        )
+
+    def test_old_and_new_exporters_on_different_nodes_both_count(self) -> None:
+        """An exporter upgrade in progress: each node uses its own names."""
+        labels = '{gpu="0",UUID="a",pod="vllm-abc",namespace="inference"}'
+        old = f"DCGM_FI_PROF_SM_ACTIVE{labels} 0.2\n"
+        new = f"DCGM_FI_PROF_SM_UTIL_RATIO{labels} 0.8\n"
+
+        result = DCGMCollector().collect([old, new], "inference", ["vllm-abc"])
+
+        assert result.sm_active_pct == 50.0
+
+    def test_scrape_with_both_names_uses_the_new_one(self) -> None:
+        labels = '{gpu="0",UUID="a",pod="vllm-abc",namespace="inference"}'
+        text = f"DCGM_FI_PROF_SM_ACTIVE{labels} 0.2\nDCGM_FI_PROF_SM_UTIL_RATIO{labels} 0.8\n"
+
+        result = DCGMCollector().collect([text], "inference", ["vllm-abc"])
+
+        assert result.sm_active_pct == 80.0
+
     def test_collect_with_no_scrapes(self) -> None:
         assert DCGMCollector().collect([], "inference", ["vllm-abc"]) == DCGMProfilingMetrics(available=False)
 
@@ -356,3 +389,48 @@ class TestOrchestratorDCGMScrapes:
 
         discover.assert_called_once()
         orch.dcgm_collector.scrape.assert_called_once_with("http://a:9400")
+
+
+def _gpu_samples(gpu: str, sm: float, extra: str = "") -> str:
+    labels = f'{{gpu="{gpu}",UUID="GPU-{gpu}"{extra}}}'
+    return f"DCGM_FI_DEV_GPU_TEMP{labels} 60\nDCGM_FI_PROF_SM_ACTIVE{labels} {sm}\n"
+
+
+class TestCollectSharedGpu:
+    """Whole-GPU figures for a workload with no nvidia.com/gpu request (#99)."""
+
+    def test_single_gpu_node(self) -> None:
+        result = DCGMCollector().collect_shared_gpu([_gpu_samples("0", 0.4)])
+        assert result == DCGMProfilingMetrics(available=True, sm_active_pct=40.0)
+
+    def test_samples_repeated_per_sharing_pod_are_one_gpu(self) -> None:
+        text = _gpu_samples("0", 0.4, ',pod="a",vgpu="0"') + _gpu_samples("0", 0.4, ',pod="b",vgpu="1"')
+        assert DCGMCollector().collect_shared_gpu([text]).sm_active_pct == 40.0
+
+    def test_several_gpus_on_the_node_is_unknown(self) -> None:
+        text = _gpu_samples("0", 0.4) + _gpu_samples("1", 0.9)
+        assert DCGMCollector().collect_shared_gpu([text]).available is False
+
+    def test_one_usable_node_does_not_stand_in_for_the_other(self) -> None:
+        two_gpus = _gpu_samples("0", 0.4) + _gpu_samples("1", 0.9)
+        assert DCGMCollector().collect_shared_gpu([_gpu_samples("0", 0.4), two_gpus]).available is False
+
+    def test_metric_missing_on_one_node_is_unknown(self) -> None:
+        dram = 'DCGM_FI_PROF_DRAM_ACTIVE{gpu="0",UUID="GPU-0"} 0.3\n'
+        result = DCGMCollector().collect_shared_gpu([_gpu_samples("0", 0.4) + dram, _gpu_samples("0", 0.6)])
+        assert result == DCGMProfilingMetrics(available=True, sm_active_pct=50.0)
+
+    def test_new_names_win_when_a_scrape_has_both(self) -> None:
+        text = _gpu_samples("0", 0.2) + 'DCGM_FI_PROF_SM_UTIL_RATIO{gpu="0",UUID="GPU-0"} 0.8\n'
+        assert DCGMCollector().collect_shared_gpu([text]).sm_active_pct == 80.0
+
+    def test_mig_instances_are_unknown(self) -> None:
+        text = _gpu_samples("0", 0.4, ',GPU_I_ID="1",GPU_I_PROFILE="1g.10gb"')
+        assert DCGMCollector().collect_shared_gpu([text]).available is False
+
+    def test_no_profiling_metrics_is_unavailable(self) -> None:
+        text = 'DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="a"} 96\nDCGM_FI_DEV_FB_USED{gpu="0",UUID="a"} 0\n'
+        assert DCGMCollector().collect_shared_gpu([text]) == DCGMProfilingMetrics(available=False)
+
+    def test_no_scrape_is_unavailable(self) -> None:
+        assert DCGMCollector().collect_shared_gpu([]).available is False

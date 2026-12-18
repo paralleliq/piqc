@@ -8,7 +8,14 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Added
+- Workloads that share a GPU without an `nvidia.com/gpu` request get the DCGM activity of the whole GPU as `node.gpu.smActivePct`, `node.gpu.tensorActivePct` and `node.gpu.dramActivePct` (`runtimeState.nodeDcgm` in YAML/JSON). It includes the load of every pod on that GPU, so it isn't sent as `obs.gpu.*`. Only on nodes with one GPU: with several, nothing says which one the pod uses. The exporter's default metrics file has tensor and DRAM activity but not SM activity, which has to be enabled there. (#99)
+
+### Changed
+- Deployments that use a GPU without an `nvidia.com/gpu` request (shared GPU) say so in the table: `N/A*` with the reason below it, and the GPU model from the node's `nvidia.com/gpu.product` label. The cost summary says they aren't included. YAML and JSON output have `resources.gpuWithoutRequest` and `nodeGpuType`; the facts bundle (`piqc-facts.json`, `--push-url`) doesn't carry them yet. (#96)
+
 ### Fixed
+- DCGM facts are read again from dcgm-exporter 4.9.0 and later, which renamed the profiling metrics (e.g. `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` is now `DCGM_FI_PROF_TENSOR_UTIL_RATIO`). piqc only knew the old names and reported nothing. Both are read. (#99)
 - The Prometheus coverage check finds ServiceMonitors again. It called a Kubernetes client method that doesn't exist in the pinned version (30.1.0), and the error was swallowed, so every cluster reported "vLLM → Prometheus: 0/N matched". (#95)
 - When piqc can't list ServiceMonitors (no permission, API error), the coverage report says scrape coverage is unknown instead of "0/N matched". A cluster without Prometheus Operator still counts as none. `rbac/clusterrole.yaml` now grants list on ServiceMonitors, like `deploy/rbac.yaml` and the Helm chart.
 - TTFT, TPOT and end-to-end latency percentiles are left out when no request was measured between the two `/metrics` scrapes (idle, cool-down, or the second scrape failed). They used to fall back to the percentiles since the pod started, so an idle server showed old latency as if it were current. `obs.tpot.p95Ms` and `obs.requestLatency.p95Ms`/`p99Ms` are missing from the facts bundle in that case. (#98)
