@@ -257,6 +257,24 @@ class TestDCGMCollector:
             available=True, tensor_active_pct=80.0, dram_active_pct=30.0, sm_active_pct=90.0
         )
 
+    def test_old_and_new_exporters_on_different_nodes_both_count(self) -> None:
+        """An exporter upgrade in progress: each node uses its own names."""
+        labels = '{gpu="0",UUID="a",pod="vllm-abc",namespace="inference"}'
+        old = f"DCGM_FI_PROF_SM_ACTIVE{labels} 0.2\n"
+        new = f"DCGM_FI_PROF_SM_UTIL_RATIO{labels} 0.8\n"
+
+        result = DCGMCollector().collect([old, new], "inference", ["vllm-abc"])
+
+        assert result.sm_active_pct == 50.0
+
+    def test_scrape_with_both_names_uses_the_new_one(self) -> None:
+        labels = '{gpu="0",UUID="a",pod="vllm-abc",namespace="inference"}'
+        text = f"DCGM_FI_PROF_SM_ACTIVE{labels} 0.2\nDCGM_FI_PROF_SM_UTIL_RATIO{labels} 0.8\n"
+
+        result = DCGMCollector().collect([text], "inference", ["vllm-abc"])
+
+        assert result.sm_active_pct == 80.0
+
     def test_collect_with_no_scrapes(self) -> None:
         assert DCGMCollector().collect([], "inference", ["vllm-abc"]) == DCGMProfilingMetrics(available=False)
 
