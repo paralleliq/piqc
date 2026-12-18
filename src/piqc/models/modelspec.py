@@ -461,6 +461,12 @@ class RuntimeState(BaseModel):
     dcgm: Optional[DCGMRuntimeState] = Field(
         None, description="DCGM Exporter profiling state, if one was found"
     )
+    node_dcgm: Optional[DCGMRuntimeState] = Field(
+        None,
+        alias="nodeDcgm",
+        description="The same figures for the node's whole GPU, when the workload "
+        "shares it without an nvidia.com/gpu request. Includes the other pods' load.",
+    )
     collection_method: str = Field(
         "kubernetes-only",
         alias="collectionMethod",

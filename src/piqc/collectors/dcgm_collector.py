@@ -20,6 +20,7 @@ never a guess and never a scan-blocking error.
 """
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -191,27 +192,56 @@ class DCGMCollector:
         pods = set(pod_names)
         samples: dict[str, list[float]] = {}
         for text in metrics_texts:
-            # Old names this exporter also sends under the new one: skip them
-            duplicated = {
-                old for old, new in _RENAMED_METRICS.items()
-                if re.search(rf"^{new}\{{", text, re.MULTILINE)
-            }
-            for line in text.splitlines():
-                match = self._parser.METRIC_LINE_PATTERN.match(line.strip())
-                if not match or match.group("name") in duplicated:
-                    continue
-                labels = dict(self._parser.LABEL_PATTERN.findall(match.group("labels") or ""))
+            for name, labels, value in self._samples(text):
                 pod = next((labels[k] for k in _POD_LABELS if labels.get(k)), None)
                 pod_namespace = next((labels[k] for k in _NAMESPACE_LABELS if labels.get(k)), None)
                 if pod not in pods or pod_namespace != namespace:
                     continue
-                try:
-                    value = float(match.group("value"))
-                except ValueError:
-                    continue
-                name = _RENAMED_METRICS.get(match.group("name"), match.group("name"))
                 samples.setdefault(name, []).append(value)
 
+        return self._to_metrics(samples)
+
+    def collect_shared_gpu(self, metrics_texts: list[str]) -> DCGMProfilingMetrics:
+        """Whole-GPU figures for a workload that shares a GPU without
+        requesting it, so no sample carries its pod's label. Takes one scrape
+        per node the workload runs on. Only nodes with a single GPU count: on
+        the others nothing says which GPU the workload is on. Unavailable if
+        any scraped node can't be used (several GPUs, or split into MIG instances)."""
+        samples: dict[str, list[float]] = {}
+        for text in metrics_texts:
+            gpus = set()
+            for name, labels, value in self._samples(text):
+                if "gpu" not in labels:
+                    continue
+                if labels.get("GPU_I_ID"):
+                    return DCGMProfilingMetrics(available=False)
+                gpus.add(labels["gpu"])
+                samples.setdefault(name, []).append(value)
+            if len(gpus) != 1:
+                return DCGMProfilingMetrics(available=False)
+        return self._to_metrics(samples)
+
+    def _samples(self, text: str) -> Iterator[tuple[str, dict[str, str], float]]:
+        """(name, labels, value) of every sample in a /metrics text, under the
+        metrics' current names."""
+        # Old names this exporter also sends under the new one: skip them
+        duplicated = {
+            old for old, new in _RENAMED_METRICS.items()
+            if re.search(rf"^{new}\{{", text, re.MULTILINE)
+        }
+        for line in text.splitlines():
+            match = self._parser.METRIC_LINE_PATTERN.match(line.strip())
+            if not match or match.group("name") in duplicated:
+                continue
+            try:
+                value = float(match.group("value"))
+            except ValueError:
+                continue
+            labels = dict(self._parser.LABEL_PATTERN.findall(match.group("labels") or ""))
+            name = match.group("name")
+            yield _RENAMED_METRICS.get(name, name), labels, value
+
+    def _to_metrics(self, samples: dict[str, list[float]]) -> DCGMProfilingMetrics:
         tensor_active = self._average(samples.get(_TENSOR_ACTIVE_METRIC))
         dram_active = self._average(samples.get(_DRAM_ACTIVE_METRIC))
         sm_active = self._average(samples.get(_SM_ACTIVE_METRIC))

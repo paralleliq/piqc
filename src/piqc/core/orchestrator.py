@@ -814,9 +814,15 @@ class ScanOrchestrator:
         # nodes are scraped (cached per node per scan); here we keep only the
         # samples for this deployment's own pods.
         if self.enable_runtime_collection:
+            dcgm_scrapes = self._get_dcgm_scrapes(deployment)
             dcgm_metrics = self.dcgm_collector.collect(
-                self._get_dcgm_scrapes(deployment), deployment.namespace, deployment.pod_names
+                dcgm_scrapes, deployment.namespace, deployment.pod_names
             )
+            # A shared GPU isn't labelled with this deployment's pods; report
+            # the whole GPU's figures, kept apart from the per-workload ones.
+            node_level = not dcgm_metrics.available and deployment.gpu_without_request
+            if node_level:
+                dcgm_metrics = self.dcgm_collector.collect_shared_gpu(dcgm_scrapes)
             if dcgm_metrics.available:
                 dcgm_state = DCGMRuntimeState(
                     available=True,
@@ -825,7 +831,9 @@ class ScanOrchestrator:
                     sm_active_pct=dcgm_metrics.sm_active_pct,
                 )
                 if runtime_state is None:
-                    runtime_state = RuntimeState(collection_method="dcgm-exporter", dcgm=dcgm_state)
+                    runtime_state = RuntimeState(collection_method="dcgm-exporter")
+                if node_level:
+                    runtime_state.node_dcgm = dcgm_state
                 else:
                     runtime_state.dcgm = dcgm_state
 
