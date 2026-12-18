@@ -631,22 +631,25 @@ class K8sClient:
             logger.debug(f"Failed to check for API group '{group}': {e}")
             return False
 
-    def list_service_monitors(self) -> list[dict[str, Any]]:
+    def list_service_monitors(self) -> Optional[list[dict[str, Any]]]:
         """
         List Prometheus Operator ServiceMonitor objects across all namespaces.
 
-        Read-only, best-effort: ServiceMonitor is a CRD, not a core resource,
-        so a cluster without Prometheus Operator installed (or without RBAC
-        to list it) simply returns an empty list rather than raising —
-        coverage discovery treats "couldn't check" the same as "found none"
-        for this optional signal.
+        Read-only, best-effort. A cluster without Prometheus Operator (the CRD
+        doesn't exist, so the API answers 404) has no ServiceMonitors and gets
+        an empty list. Any other failure, such as a 403 because the RBAC in
+        use doesn't grant list on servicemonitors, returns None: piqc couldn't
+        check, which is not the same as finding none.
 
         Returns:
-            List of raw ServiceMonitor objects (as dicts — CRDs have no
-            typed client model).
+            List of raw ServiceMonitor objects (as dicts; CRDs have no typed
+            client model), or None if they couldn't be listed.
         """
         try:
-            result = self.custom_objects_api.list_custom_object_for_all_namespaces(
+            # list_cluster_custom_object lists a namespaced CRD across all
+            # namespaces. list_custom_object_for_all_namespaces does not exist
+            # in the kubernetes client piqc pins (30.1.0).
+            result = self.custom_objects_api.list_cluster_custom_object(
                 group="monitoring.coreos.com",
                 version="v1",
                 plural="servicemonitors",
@@ -655,9 +658,15 @@ class K8sClient:
             items = result.get("items", [])
             logger.debug(f"Found {len(items)} ServiceMonitor(s)")
             return items
+        except ApiException as e:
+            if e.status == 404:
+                logger.debug("ServiceMonitor CRD not installed")
+                return []
+            logger.warning(f"Could not list ServiceMonitors (HTTP {e.status}); vLLM scrape coverage is unknown")
+            return None
         except Exception as e:
-            logger.debug(f"Failed to list ServiceMonitors: {e}")
-            return []
+            logger.warning(f"Could not list ServiceMonitors ({e}); vLLM scrape coverage is unknown")
+            return None
 
     def list_all_services(self) -> list[V1Service]:
         """

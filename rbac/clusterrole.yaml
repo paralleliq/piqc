@@ -55,3 +55,8 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get", "list"]
+
+  # Prometheus Operator - ServiceMonitors (for `piqc scan --coverage`)
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["servicemonitors"]
+    verbs: ["get", "list"]
