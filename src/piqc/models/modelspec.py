@@ -228,6 +228,19 @@ class ResourceInfo(BaseModel):
 
     replicas: int = Field(..., description="Number of pod replicas")
     gpus: list[GPUInfo] = Field(default_factory=list, description="GPU information")
+    gpu_without_request: Optional[bool] = Field(
+        None,
+        alias="gpuWithoutRequest",
+        description="The pod uses the GPU through the NVIDIA runtime without an "
+        "nvidia.com/gpu request (shared GPU), so its share of the GPU is unknown "
+        "and `gpus` is empty",
+    )
+    node_gpu_type: Optional[str] = Field(
+        None,
+        alias="nodeGpuType",
+        description="GPU type of the node (nvidia.com/gpu.product label), "
+        "only set with gpuWithoutRequest",
+    )
     cpu: Optional[CPUInfo] = Field(None, description="Real-time CPU utilization")
     gpu_memory_utilization: Optional[float] = Field(
         None,
@@ -579,6 +592,9 @@ class InferenceDeployment(BaseModel):
     
     # Resource specifications
     gpu_count: int = Field(0, description="Number of GPUs requested")
+    gpu_without_request: bool = Field(
+        False, description="Uses the GPU through the NVIDIA runtime with no GPU request"
+    )
     cpu_request: Optional[str] = Field(None, description="CPU request")
     memory_request: Optional[str] = Field(None, description="Memory request")
 
