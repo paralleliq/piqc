@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Changed
+- Deployments that use a GPU without an `nvidia.com/gpu` request (shared GPU) say so in the table: `N/A*` with the reason below it, and the GPU model from the node's `nvidia.com/gpu.product` label. The cost summary says they aren't included. YAML and JSON output have `resources.gpuWithoutRequest` and `nodeGpuType`. (#96)
+
 ### Fixed
 - The Prometheus coverage check finds ServiceMonitors again. It called a Kubernetes client method that doesn't exist in the pinned version (30.1.0), and the error was swallowed, so every cluster reported "vLLM → Prometheus: 0/N matched". (#95)
 - When piqc can't list ServiceMonitors (no permission, API error), the coverage report says scrape coverage is unknown instead of "0/N matched". A cluster without Prometheus Operator still counts as none. `rbac/clusterrole.yaml` now grants list on ServiceMonitors, like `deploy/rbac.yaml` and the Helm chart.
