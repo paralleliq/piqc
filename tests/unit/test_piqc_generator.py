@@ -76,6 +76,9 @@ def create_test_modelspec(
     requests_finished_in_window: int | None = None,
     requests_running: int = 5,
     requests_waiting: int = 2,
+    tpot_p95: float | None = None,
+    e2e_p95: float | None = None,
+    e2e_p99: float | None = None,
 ) -> ModelSpec:
     """Create a test ModelSpec with configurable parameters."""
     runtime_state = None
@@ -95,6 +98,9 @@ def create_test_modelspec(
                 generation_tokens_p95=generation_tokens_p95,
                 requests_per_sec=requests_per_sec,
                 requests_finished_in_window=requests_finished_in_window,
+                tpot_p95=tpot_p95,
+                e2e_p95=e2e_p95,
+                e2e_p99=e2e_p99,
                 api_available=True,
                 health_status="healthy",
                 collection_timestamp="2024-01-01T00:00:00Z",
@@ -857,6 +863,18 @@ class TestRuntimeMetrics:
             include_runtime=True, requests_per_sec=0.4, requests_finished_in_window=2))
         assert facts["obs.rps.avg"]["value"] == 0.4
         assert facts["obs.rps.avg"]["dataConfidence"] == "low"
+
+    def test_request_latency_low_confidence_with_few_completions(self) -> None:
+        """End-to-end percentiles from fewer than MIN_COMPLETIONS_IN_WINDOW
+        requests are LOW; TPOT has a sample per token, so it stays MEDIUM (#97)."""
+        for finished, expected in ((2, "low"), (None, "low"), (5, "medium")):
+            facts = self._facts(create_test_modelspec(
+                include_runtime=True, requests_finished_in_window=finished,
+                tpot_p95=0.05, e2e_p95=144.0, e2e_p99=155.0))
+            assert facts["obs.requestLatency.p95Ms"]["value"] == 144000.0
+            assert facts["obs.requestLatency.p95Ms"]["dataConfidence"] == expected
+            assert facts["obs.requestLatency.p99Ms"]["dataConfidence"] == expected
+            assert facts["obs.tpot.p95Ms"]["dataConfidence"] == "medium"
 
     def test_extract_vllm_kv_cache_usage(self) -> None:
         """Test obs.vllm.kvCacheUsagePct from runtime state."""
