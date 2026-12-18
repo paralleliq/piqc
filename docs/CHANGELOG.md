@@ -8,6 +8,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Added
+- `--metrics-window SECONDS` (or `PIQC_METRICS_WINDOW`) sets the time between the two `/metrics` scrapes that rates and latency percentiles cover. The default stays 5 s, which is too short when requests take minutes: only 1 or 2 finish in the window. (#97)
+
+### Changed
+- `obs.requestLatency.p95Ms` and `p99Ms` have LOW confidence when fewer than 5 requests finished in the window, like `obs.rps.avg`. (#97)
+
 ### Fixed
 - The Prometheus coverage check finds ServiceMonitors again. It called a Kubernetes client method that doesn't exist in the pinned version (30.1.0), and the error was swallowed, so every cluster reported "vLLM → Prometheus: 0/N matched". (#95)
 - When piqc can't list ServiceMonitors (no permission, API error), the coverage report says scrape coverage is unknown instead of "0/N matched". A cluster without Prometheus Operator still counts as none. `rbac/clusterrole.yaml` now grants list on ServiceMonitors, like `deploy/rbac.yaml` and the Helm chart.
