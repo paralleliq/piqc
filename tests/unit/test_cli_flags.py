@@ -6,14 +6,17 @@ import json
 from io import StringIO
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 from click.testing import CliRunner
 from rich.console import Console
 
 from piqc.cli import commands
-from piqc.core.orchestrator import ScanResult, UnallocatedNodeInfo
+from piqc.collectors.vllm_api_client import VLLMRuntimeMetrics
+from piqc.core.orchestrator import ScanOrchestrator, ScanResult, UnallocatedNodeInfo
 from piqc.generators.table_generator import TableGenerator
 from piqc.models.coverage import CoverageCheck, CoverageReport
+from piqc.models.modelspec import InferenceDeployment
 
 
 def _run_scan(args, result=None):
@@ -100,3 +103,52 @@ class TestNodeCostZero:
         )
         # $3/GPU/hr * 8 GPUs * 24h = $576/day would show up if 0 fell back to --gpu-cost
         assert "576" not in buf.getvalue()
+
+
+class TestMetricsWindowFlag:
+    """--metrics-window / PIQC_METRICS_WINDOW sets the /metrics window (#97)."""
+
+    def test_default_is_five_seconds(self):
+        out, orch_cls = _run_scan([])
+        assert out.exit_code == 0, out.output
+        assert orch_cls.call_args.kwargs["metrics_window"] == 5
+
+    def test_flag_reaches_the_orchestrator(self):
+        out, orch_cls = _run_scan(["--metrics-window", "60"])
+        assert out.exit_code == 0, out.output
+        assert orch_cls.call_args.kwargs["metrics_window"] == 60
+
+    def test_env_var_is_used_and_flag_wins(self, monkeypatch):
+        monkeypatch.setenv("PIQC_METRICS_WINDOW", "30")
+        _, orch_cls = _run_scan([])
+        assert orch_cls.call_args.kwargs["metrics_window"] == 30
+        _, orch_cls = _run_scan(["--metrics-window", "60"])
+        assert orch_cls.call_args.kwargs["metrics_window"] == 60
+
+    def test_zero_is_rejected(self):
+        out, _ = _run_scan(["--metrics-window", "0"])
+        assert out.exit_code != 0
+        assert "Invalid value" in out.output
+
+    @pytest.mark.parametrize(
+        "client, service",
+        [
+            ("VLLMAPIClient", ("http://10.0.0.1:8000", None)),
+            ("KubectlExecVLLMClient", ("kubectl-exec", 8000)),
+        ],
+    )
+    def test_window_reaches_both_vllm_clients(self, client, service):
+        k8s = MagicMock(cluster_name="c", context="c")
+        k8s.list_pods.return_value = []
+        orch = ScanOrchestrator(
+            k8s_client=k8s, enable_exec=False, enable_runtime_collection=True, metrics_window=60
+        )
+        deployment = InferenceDeployment(
+            name="vllm", namespace="inference", framework="vllm", confidence=0.9,
+            deployment_type="Deployment", replicas=1, pod_names=["vllm-abc"],
+        )
+        with patch("piqc.core.orchestrator.discover_vllm_service", return_value=service), \
+                patch(f"piqc.core.orchestrator.{client}") as client_cls:
+            client_cls.return_value.get_runtime_metrics.return_value = VLLMRuntimeMetrics()
+            orch._generate_modelspec(deployment, ScanResult())
+        assert client_cls.call_args.kwargs["scrape_interval"] == 60
