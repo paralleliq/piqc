@@ -876,6 +876,27 @@ class PIQCGenerator:
                     units="W",
                 )
 
+        # node.gpu.*ActivePct: the node's whole GPU, for a workload that shares
+        # it without a request. Not obs.gpu.*, which is the workload's own GPUs.
+        node_dcgm = spec.runtime_state.node_dcgm if spec.runtime_state else None
+        if node_dcgm and node_dcgm.available:
+            for fact_key, value in (
+                ("node.gpu.tensorActivePct", node_dcgm.tensor_active_pct),
+                ("node.gpu.dramActivePct", node_dcgm.dram_active_pct),
+                ("node.gpu.smActivePct", node_dcgm.sm_active_pct),
+            ):
+                if value is not None:
+                    facts[fact_key] = FactValue(
+                        value=value,
+                        source=Source(
+                            type=SourceType.HTTP_METRICS,
+                            method="GET /metrics (DCGM Exporter)",
+                        ),
+                        data_confidence=Confidence.MEDIUM,
+                        observed_at=self._timestamp,
+                        units="%",
+                    )
+
         cpu = spec.resources.cpu
         if cpu is not None:
             # obs.cpu.utilAvgPct (optional extended)
