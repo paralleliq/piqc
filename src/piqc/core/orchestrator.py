@@ -19,6 +19,7 @@ from piqc.collectors.cpu_collector import CPUCollector
 from piqc.collectors.dcgm_collector import DCGMCollector, discover_dcgm_exporter
 from piqc.collectors.gpu_collector import GPUCollector, GPUMetrics
 from piqc.collectors.vllm_api_client import (
+    SCRAPE_INTERVAL_SECONDS,
     KubectlExecVLLMClient,
     VLLMAPIClient,
     VLLMRuntimeMetrics,
@@ -258,6 +259,7 @@ class ScanOrchestrator:
         enable_coverage: bool = False,
         workers: int = 5,
         timeout: int = 30,
+        metrics_window: float = SCRAPE_INTERVAL_SECONDS,
     ) -> None:
         """
         Initialize the orchestrator.
@@ -274,6 +276,7 @@ class ScanOrchestrator:
                 checks beyond the normal scan; off by default.
             workers: Number of parallel workers for scanning.
             timeout: Timeout for individual operations.
+            metrics_window: Seconds between the two /metrics scrapes.
         """
         self.k8s_client = k8s_client
         self.enable_exec = enable_exec
@@ -282,6 +285,7 @@ class ScanOrchestrator:
         self.enable_coverage = enable_coverage
         self.workers = workers
         self.timeout = timeout
+        self.metrics_window = metrics_window
 
         # Initialize components
         self.discovery = DeploymentDiscovery()
@@ -723,12 +727,17 @@ class ScanOrchestrator:
                                 pod_name=pod_name,
                                 port=port,
                                 timeout=self.timeout,
+                                scrape_interval=self.metrics_window,
                                 container=deployment.container_name,
                             )
                             collection_method = "vllm-api-kubectl-exec"
                         else:
                             # Direct HTTP access
-                            api_client = VLLMAPIClient(access_method, timeout=self.timeout)
+                            api_client = VLLMAPIClient(
+                                access_method,
+                                timeout=self.timeout,
+                                scrape_interval=self.metrics_window,
+                            )
                             collection_method = "vllm-api"
                         
                         vllm_metrics = api_client.get_runtime_metrics()

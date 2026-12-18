@@ -70,7 +70,7 @@ class VLLMRequestMetrics:
     # when it can't be measured (only one scrape, counter missing or reset).
     requests_per_second: Optional[float] = None
     # How many requests finished in that window; the rate is only as good
-    # as this count (a 5 s window sees whole completions only).
+    # as this count (a short window sees whole completions only).
     requests_finished_in_window: Optional[int] = None
 
 
@@ -281,7 +281,7 @@ class PrometheusMetricsParser:
 
 
 
-# Seconds between the two /metrics scrapes. Throughput and latency
+# Default seconds between the two /metrics scrapes (--metrics-window). Throughput and latency
 # percentiles are computed from the change between them, so they describe
 # the last few seconds instead of everything since the pod started.
 SCRAPE_INTERVAL_SECONDS = 5.0
