@@ -3,6 +3,7 @@
 from io import StringIO
 from unittest.mock import MagicMock
 
+import pytest
 from kubernetes.client import (
     V1Container,
     V1Node,
@@ -18,6 +19,7 @@ from rich.console import Console
 
 from piqc.core.orchestrator import ScanOrchestrator
 from piqc.generators.table_generator import TableGenerator
+from piqc.models.modelspec import GPUInfo
 
 
 def _node(labels=None):
@@ -28,8 +30,15 @@ def _node(labels=None):
     )
 
 
-def _pod(name, runtime_class="nvidia", gpus=None):
-    limits = {"nvidia.com/gpu": gpus} if gpus else None
+def _container(name, limits=None, **kwargs):
+    return V1Container(
+        name=name, resources=V1ResourceRequirements(limits=limits, requests=limits), **kwargs
+    )
+
+
+def _pod(name, runtime_class="nvidia", gpus=None, limits=None, init_limits=None):
+    if gpus:
+        limits = {"nvidia.com/gpu": gpus}
     return V1Pod(
         metadata=V1ObjectMeta(
             name=f"{name}-abc12-xyz",
@@ -42,13 +51,12 @@ def _pod(name, runtime_class="nvidia", gpus=None):
             node_name="spark",
             runtime_class_name=runtime_class,
             containers=[
-                V1Container(
-                    name="vllm",
-                    image="vllm/vllm-openai:v0.10.0",
-                    args=["--model", f"org/{name}-7B"],
-                    resources=V1ResourceRequirements(limits=limits, requests=limits),
+                _container(
+                    "vllm", limits,
+                    image="vllm/vllm-openai:v0.10.0", args=["--model", f"org/{name}-7B"],
                 )
             ],
+            init_containers=[_container("init", init_limits)] if init_limits else None,
         ),
         status=V1PodStatus(phase="Running"),
     )
@@ -115,3 +123,29 @@ class TestSharedGpu:
         assert spec.resources.gpu_without_request is None
         assert spec.resources.gpus[0].type == "NVIDIA-GB10"
         assert "N/A*" not in _table([spec])
+
+    @pytest.mark.parametrize(
+        "pod",
+        [
+            _pod("phi", limits={"nvidia.com/mig-1g.10gb": "1"}),
+            _pod("phi", limits={"nvidia.com/gpu.shared": "1"}),
+            _pod("phi", init_limits={"nvidia.com/gpu": "1"}),
+        ],
+        ids=["mig", "gpu.shared", "init-container"],
+    )
+    def test_other_gpu_requests_are_not_marked_as_missing(self, pod):
+        spec = _scan([pod], GB10).modelspecs[0]
+        assert spec.resources.gpu_without_request is None
+        assert "N/A*" not in _table([spec])
+
+    def test_rdma_only_request_is_still_a_gpu_without_a_request(self):
+        spec = _scan([_pod("phi", limits={"nvidia.com/hostdev": "1"})], GB10).modelspecs[0]
+        assert spec.resources.gpu_without_request is True
+
+    def test_known_gpus_win_over_the_marker(self):
+        """GPUs known some other way (FAKE_GPU_* test workloads) are shown."""
+        spec = _scan([_pod("phi")], GB10).modelspecs[0]
+        spec.resources.gpus = [GPUInfo(index=0, type="L4", utilization=50)]
+        out = _table([spec])
+        assert "1xL4" in out and "$0.80" in out
+        assert "N/A*" not in out and "not included above" not in out

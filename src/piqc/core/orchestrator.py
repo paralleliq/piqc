@@ -167,6 +167,19 @@ def capacity_type_from_labels(labels: Optional[dict[str, str]]) -> Optional[str]
     return None
 
 
+def _requests_nvidia_gpu(pod) -> bool:
+    """True if any container asks for a whole GPU, a shared one
+    (nvidia.com/gpu.shared) or a MIG instance (nvidia.com/mig-*)."""
+    for container in (pod.spec.containers or []) + (pod.spec.init_containers or []):
+        resources = container.resources
+        if not resources:
+            continue
+        for key in {**(resources.limits or {}), **(resources.requests or {})}:
+            if key.startswith(("nvidia.com/gpu", "nvidia.com/mig-")):
+                return True
+    return False
+
+
 def _uses_gpu_without_request(pod) -> bool:
     """True if a pod uses the GPU through the NVIDIA runtime without an
     nvidia.com/gpu request: runtimeClassName nvidia, or NVIDIA_VISIBLE_DEVICES
@@ -496,7 +509,9 @@ class ScanOrchestrator:
             deployment = self.discovery.analyze_pod(pod)
             if deployment:
                 deployment.gpu_without_request = (
-                    deployment.gpu_count == 0 and _uses_gpu_without_request(pod)
+                    deployment.gpu_count == 0
+                    and not _requests_nvidia_gpu(pod)
+                    and _uses_gpu_without_request(pod)
                 )
                 deployments.append(deployment)
 
