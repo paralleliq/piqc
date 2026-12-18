@@ -20,6 +20,7 @@ from piqc.core.orchestrator import (
 )
 from piqc.models.coverage import CoverageCheck, CoverageReport
 from piqc.models.modelspec import ModelSpec
+from piqc.pricing import ATTRIBUTION, ATTRIBUTION_URL
 from piqc.utils.logger import get_logger
 
 
@@ -167,14 +168,21 @@ class TableGenerator:
     Uses Rich library for professional terminal output.
     """
     
-    def __init__(self, console: Optional[Console] = None) -> None:
+    def __init__(
+        self,
+        console: Optional[Console] = None,
+        prices_updated_at: Optional[datetime] = None,
+    ) -> None:
         """
         Initialize the table generator.
         
         Args:
             console: Rich console instance. Creates new one if not provided.
+            prices_updated_at: Date of the live GPU prices, if they were loaded.
         """
         self.console = console or Console()
+        self.prices_updated_at = prices_updated_at
+        self._placements: dict[str, WorkloadPlacement] = {}
     
     def generate_summary_table(
         self,
@@ -199,6 +207,7 @@ class TableGenerator:
             workload_placements: Per-deployment placement, keyed by
                 "namespace/name"; used to mark deployments on spot nodes.
         """
+        self._placements = workload_placements or {}
         if not modelspecs:
             self.console.print("[dim]No inference deployments found[/dim]")
             # Idle GPU nodes and pending GPU pods are still waste to report.
@@ -414,10 +423,19 @@ class TableGenerator:
                 f"  - {framework:12s}: {count:3d} deployment(s) ({percentage:.0f}%)"
             )
     
-    def _estimate_gpu_cost(self, gpu_type: str, override: Optional[float]) -> float:
+    def _live_price(self, spec: ModelSpec) -> Optional[float]:
+        """Live $/GPU/hr of the nodes the deployment runs on, if known."""
+        placement = self._placements.get(f"{spec.metadata.namespace}/{spec.metadata.name}")
+        return placement.gpu_price if placement else None
+
+    def _estimate_gpu_cost(
+        self, gpu_type: str, override: Optional[float], live_price: Optional[float] = None
+    ) -> float:
         """Return $/hr for a single GPU of the given type."""
         if override is not None:
             return override
+        if live_price is not None:
+            return live_price
         if gpu_type in _GPU_COST_PER_HOUR:
             return _GPU_COST_PER_HOUR[gpu_type]
         gpu_upper = gpu_type.upper()
@@ -437,7 +455,11 @@ class TableGenerator:
         if gpu_cost_override is not None or not workload_placements:
             return False
         placement = workload_placements.get(f"{spec.metadata.namespace}/{spec.metadata.name}")
-        return placement is not None and placement.capacity_type == "spot"
+        return (
+            placement is not None
+            and placement.capacity_type == "spot"
+            and placement.gpu_price is None
+        )
 
     def _estimate_gpu_peak_tflops(self, gpu_type: str) -> float:
         """Return theoretical peak TFLOPS (bf16) for a single GPU."""
@@ -525,7 +547,8 @@ class TableGenerator:
             return None, None
 
         cost_per_hr = sum(
-            self._estimate_gpu_cost(gpu.type, gpu_cost_override) for gpu in gpus
+            self._estimate_gpu_cost(gpu.type, gpu_cost_override, self._live_price(spec))
+            for gpu in gpus
         ) * spec.resources.replicas
 
         utilizations = [gpu.utilization for gpu in gpus if gpu.utilization is not None]
@@ -581,6 +604,7 @@ class TableGenerator:
         workload_placements: Optional[dict[str, WorkloadPlacement]] = None,
     ) -> None:
         """Print a cost summary panel below the table."""
+        self._placements = workload_placements or {}
         total_cost_hr = 0.0
         idle_day = 0.0
         missing_util = 0
@@ -607,9 +631,9 @@ class TableGenerator:
             if node.node_name in fragmented_node_names:
                 continue
             node_override = node_cost_override if node_cost_override is not None else gpu_cost_override
-            rate = self._estimate_gpu_cost(node.gpu_type, node_override)
+            rate = self._estimate_gpu_cost(node.gpu_type, node_override, node.gpu_price)
             dark_day += rate * node.unallocated_gpus * 24.0
-            if node.capacity_type == "spot" and node_override is None:
+            if node.capacity_type == "spot" and node_override is None and node.gpu_price is None:
                 spot_node_names.add(node.node_name)
             dark_gpu_count += node.unallocated_gpus
 
@@ -634,9 +658,9 @@ class TableGenerator:
         frag_gpu_count = 0
         for node in (fragmented_nodes or []):
             node_override = node_cost_override if node_cost_override is not None else gpu_cost_override
-            rate = self._estimate_gpu_cost(node.gpu_type, node_override)
+            rate = self._estimate_gpu_cost(node.gpu_type, node_override, node.gpu_price)
             frag_day += rate * node.stranded_gpus * 24.0
-            if node.capacity_type == "spot" and node_override is None:
+            if node.capacity_type == "spot" and node_override is None and node.gpu_price is None:
                 spot_node_names.add(node.node_name)
             frag_gpu_count += node.stranded_gpus
 
@@ -727,6 +751,9 @@ class TableGenerator:
                 f"\n  [dim]Pass --gpu-cost / --node-cost with your spot rate for a closer estimate.[/dim]"
             )
 
+        if self.prices_updated_at is not None:
+            lines.extend(self._live_price_notes(modelspecs, unallocated_nodes or []))
+
         if missing_util > 0:
             lines.append(
                 f"\n  [dim]{missing_util} deployment(s) missing GPU util data"
@@ -747,6 +774,25 @@ class TableGenerator:
             "  Free to get started:[/dim] [bold]paralleliq.ai[/bold]"
             "  [dim]  ·  Questions?[/dim] [bold]sam@paralleliq.ai[/bold]\n"
         )
+
+    def _live_price_notes(
+        self, modelspecs: list[ModelSpec], nodes: list[UnallocatedNodeInfo]
+    ) -> list[str]:
+        """Credit for the live prices, and what they didn't cover."""
+        live = [self._live_price(spec) is not None for spec in modelspecs if spec.resources.gpus]
+        live += [node.gpu_price is not None for node in nodes]
+        notes = []
+        if any(live):
+            notes.append(
+                f"\n  [dim]Live prices: {ATTRIBUTION}, {self.prices_updated_at:%Y-%m-%d}, {ATTRIBUTION_URL}"
+                f"\n  AWS, GCP and Azure nodes at their instance's price, other nodes at the market median.[/dim]"
+            )
+        if not all(live):
+            notes.append(
+                f"\n  [dim]No live price for {live.count(False)} deployment(s) or idle node(s)"
+                f" — piqc's built-in on-demand rates used[/dim]"
+            )
+        return notes
 
     _COVERAGE_SYMBOL = {
         "detected": "[green]✓[/green]",
@@ -926,6 +972,12 @@ class TableGenerator:
         cost_delta = actual_cost - min_cost
         if cost_delta <= 0:
             return False, None, None
+
+        # The tier costs are list prices, so with a live price keep the share of
+        # the cost that a smaller tier saves, not the list-price difference.
+        live_price = self._live_price(spec)
+        if live_price is not None and gpu_cost_override is None:
+            cost_delta *= live_price / actual_cost
 
         total_gpus = len(gpus) * spec.resources.replicas
         wasted_per_day = cost_delta * total_gpus * 24.0
