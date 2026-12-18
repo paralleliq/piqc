@@ -1,0 +1,117 @@
+"""Deployments that use a GPU without an nvidia.com/gpu request (#96)."""
+
+from io import StringIO
+from unittest.mock import MagicMock
+
+from kubernetes.client import (
+    V1Container,
+    V1Node,
+    V1NodeStatus,
+    V1ObjectMeta,
+    V1OwnerReference,
+    V1Pod,
+    V1PodSpec,
+    V1PodStatus,
+    V1ResourceRequirements,
+)
+from rich.console import Console
+
+from piqc.core.orchestrator import ScanOrchestrator
+from piqc.generators.table_generator import TableGenerator
+
+
+def _node(labels=None):
+    return V1Node(
+        metadata=V1ObjectMeta(name="spark", labels=labels),
+        spec=MagicMock(provider_id=None),
+        status=V1NodeStatus(allocatable={"nvidia.com/gpu": "1"}),
+    )
+
+
+def _pod(name, runtime_class="nvidia", gpus=None):
+    limits = {"nvidia.com/gpu": gpus} if gpus else None
+    return V1Pod(
+        metadata=V1ObjectMeta(
+            name=f"{name}-abc12-xyz",
+            namespace="ai",
+            owner_references=[
+                V1OwnerReference(api_version="apps/v1", kind="ReplicaSet", name=f"{name}-abc12", uid="1")
+            ],
+        ),
+        spec=V1PodSpec(
+            node_name="spark",
+            runtime_class_name=runtime_class,
+            containers=[
+                V1Container(
+                    name="vllm",
+                    image="vllm/vllm-openai:v0.10.0",
+                    args=["--model", f"org/{name}-7B"],
+                    resources=V1ResourceRequirements(limits=limits, requests=limits),
+                )
+            ],
+        ),
+        status=V1PodStatus(phase="Running"),
+    )
+
+
+def _scan(pods, labels=None):
+    k8s = MagicMock(cluster_name="c", context="c")
+    k8s.list_namespaces.return_value = ["ai"]
+    k8s.list_nodes.return_value = [_node(labels)]
+    k8s.list_all_pods.return_value = pods
+
+    def list_pods(namespace=None, field_selector="", **_):
+        if field_selector.startswith("metadata.name="):
+            return [p for p in pods if p.metadata.name == field_selector.split("=", 1)[1]]
+        return pods
+
+    k8s.list_pods.side_effect = list_pods
+    return ScanOrchestrator(k8s_client=k8s, enable_exec=False, workers=1).scan()
+
+
+def _table(specs):
+    buf = StringIO()
+    TableGenerator(Console(file=buf, width=220)).generate_summary_table(specs)
+    return buf.getvalue()
+
+
+GB10 = {"nvidia.com/gpu.product": "NVIDIA-GB10"}
+
+
+class TestSharedGpu:
+    def test_table_says_why_the_columns_are_empty(self):
+        result = _scan([_pod("phi"), _pod("qwen"), _pod("llama")], GB10)
+        out = _table(result.modelspecs)
+
+        rows = [line for line in out.splitlines() if "org/" in line]
+        assert len(rows) == 3
+        for row in rows:
+            cells = [c.strip() for c in row.strip("│ ").split("│")]
+            assert cells[2] == "NVIDIA-GB10*"
+            assert cells[5:] == ["N/A*"] * 5
+        assert "without an nvidia.com/gpu request (shared GPU)" in out
+        assert "3 deployment(s) use a GPU without an nvidia.com/gpu request" in out
+        assert "Total GPU spend rate" not in out
+
+    def test_gpu_type_stays_unknown_without_the_product_label(self):
+        spec = _scan([_pod("phi")], {"node.kubernetes.io/instance-type": "k3s"}).modelspecs[0]
+        assert spec.resources.gpu_without_request is True
+        assert spec.resources.node_gpu_type is None
+        assert "│ N/A* " in _table([spec])
+
+    def test_no_gpu_is_attributed_to_the_deployment(self):
+        output = _scan([_pod("phi")], GB10).modelspecs[0].to_dict()
+        assert output["resources"]["gpuWithoutRequest"] is True
+        assert output["resources"]["nodeGpuType"] == "NVIDIA-GB10"
+        assert output["resources"]["gpus"] == []
+
+    def test_cpu_only_deployment_keeps_the_plain_na(self):
+        spec = _scan([_pod("phi", runtime_class=None)], GB10).modelspecs[0]
+        assert "gpuWithoutRequest" not in spec.to_dict()["resources"]
+        assert "N/A*" not in _table([spec])
+
+    def test_pod_with_a_request_is_not_marked_as_shared(self):
+        spec = _scan([_pod("phi", gpus="1")], GB10).modelspecs[0]
+        assert spec.resources.gpu_without_request is None
+        assert spec.resources.gpus[0].type == "NVIDIA-GB10"
+        assert "N/A*" not in _table([spec])
