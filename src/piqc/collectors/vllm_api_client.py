@@ -769,31 +769,28 @@ class VLLMAPIClient:
     ) -> dict[str, float]:
         """Percentiles over the observations made between two scrapes.
 
-        Diffs each bucket's cumulative count. With a single scrape, or when no
-        requests finished in the window (low request rate, idle), falls back to
-        the lifetime percentiles. Returns {} when counts went down (pod
-        restarted between scrapes).
+        Diffs each bucket's cumulative count. Returns {} (no data) with a
+        single scrape, when nothing was observed in the window (idle, low
+        request rate), when the first scrape lacks the histogram (cut
+        short), or when counts went down (pod restarted between scrapes).
+        Never the percentiles since pod start: at idle those are old values
+        that look current.
         """
+        if previous is None:
+            return {}
         for name in names:
             curr = parsed.get(f'{name}_buckets')
-            if previous is None or curr is None:
+            if curr is None:
                 continue
             prev = previous.get(f'{name}_buckets', {})
             delta = []
             for le in sorted(curr):
-                d = curr[le] - prev.get(le, 0.0)
-                if d < 0:
+                # A missing edge is unknown, not 0: that would count every
+                # request since pod start as new
+                if le not in prev or curr[le] < prev[le]:
                     return {}
-                delta.append((le, d))
-            if sum(d for _, d in delta) > 0:
-                return self._parser._calculate_percentiles(delta)
-            break
-        # No observations in the window (low request rate or idle): fall back to
-        # the lifetime percentiles rather than reporting nothing.
-        for name in names:
-            lifetime = parsed.get(f'{name}_percentiles')
-            if lifetime:
-                return lifetime
+                delta.append((le, curr[le] - prev[le]))
+            return self._parser._calculate_percentiles(delta)
         return {}
 
     def _populate_metrics(
@@ -807,7 +804,8 @@ class VLLMAPIClient:
 
         `parsed` is the latest scrape. With `previous` (an earlier scrape) and
         `elapsed` (seconds between them), token rates and latency percentiles
-        cover just that window. Without them those fields stay None.
+        cover just that window. Without them those fields stay None, and so do
+        the latency percentiles when no request was observed in the window.
         """
 
         s = self._scalar
