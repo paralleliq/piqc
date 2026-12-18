@@ -125,8 +125,9 @@ class TestMetricsWindowFlag:
         _, orch_cls = _run_scan(["--metrics-window", "60"])
         assert orch_cls.call_args.kwargs["metrics_window"] == 60
 
-    def test_zero_is_rejected(self):
-        out, _ = _run_scan(["--metrics-window", "0"])
+    @pytest.mark.parametrize("seconds", ["0", "3601"])
+    def test_out_of_range_is_rejected(self, seconds):
+        out, _ = _run_scan(["--metrics-window", seconds])
         assert out.exit_code != 0
         assert "Invalid value" in out.output
 

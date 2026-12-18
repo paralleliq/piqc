@@ -236,7 +236,7 @@ def main() -> None:
 )
 @click.option(
     "--metrics-window",
-    type=click.IntRange(min=1),
+    type=click.IntRange(min=1, max=3600),
     default=int(SCRAPE_INTERVAL_SECONDS),
     show_default=True,
     metavar="SECONDS",
