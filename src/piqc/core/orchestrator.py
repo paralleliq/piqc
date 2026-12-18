@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from kubernetes.client import V1Node
+
 from piqc import __version__
 from piqc.collectors.config_collector import ConfigCollector
 from piqc.collectors.cpu_collector import CPUCollector
@@ -493,6 +495,9 @@ class ScanOrchestrator:
 
             deployment = self.discovery.analyze_pod(pod)
             if deployment:
+                deployment.gpu_without_request = (
+                    deployment.gpu_count == 0 and _uses_gpu_without_request(pod)
+                )
                 deployments.append(deployment)
 
         return deployments
@@ -599,33 +604,37 @@ class ScanOrchestrator:
         # Fallback: if no GPU info from nvidia-smi, infer GPU type from node labels
         if not gpu_infos and deployment.gpu_count > 0:
             try:
-                pods = self.k8s_client.list_pods(
-                    namespace=deployment.namespace,
-                    field_selector=f"metadata.name={deployment.pod_names[0]}",
-                )
-                if pods and pods[0].spec and pods[0].spec.node_name:
-                    node_name = pods[0].spec.node_name
-                    all_nodes = self.k8s_client.list_nodes()
-                    nodes = [n for n in all_nodes if n.metadata.name == node_name]
-                    if nodes:
-                        node_labels = nodes[0].metadata.labels or {}
-                        gpu_type = (
-                            node_labels.get("nvidia.com/gpu.product")
-                            or node_labels.get("cloud.google.com/gke-accelerator")
-                            or node_labels.get("node.kubernetes.io/instance-type")
-                            or "unknown"
-                        )
-                        for i in range(deployment.gpu_count):
-                            gpu_infos.append(GPUInfo(
-                                index=i,
-                                type=gpu_type,
-                                memory_total=None,
-                                node=node_name,
-                            ))
-                        has_gpu_metrics = bool(gpu_infos)
-                        logger.debug(f"Inferred GPU type from node labels: {gpu_type}")
+                node = self._get_pod_node(deployment)
+                if node:
+                    node_labels = node.metadata.labels or {}
+                    gpu_type = (
+                        node_labels.get("nvidia.com/gpu.product")
+                        or node_labels.get("cloud.google.com/gke-accelerator")
+                        or node_labels.get("node.kubernetes.io/instance-type")
+                        or "unknown"
+                    )
+                    for i in range(deployment.gpu_count):
+                        gpu_infos.append(GPUInfo(
+                            index=i,
+                            type=gpu_type,
+                            memory_total=None,
+                            node=node.metadata.name,
+                        ))
+                    has_gpu_metrics = bool(gpu_infos)
+                    logger.debug(f"Inferred GPU type from node labels: {gpu_type}")
             except Exception as e:
                 logger.debug(f"Failed to infer GPU type from node: {e}")
+
+        # Shared GPU with no request: the node says which GPU model it is, but
+        # not how much of it this deployment uses, so gpu_infos stays empty.
+        node_gpu_type: Optional[str] = None
+        if deployment.gpu_without_request:
+            try:
+                node = self._get_pod_node(deployment)
+                if node:
+                    node_gpu_type = (node.metadata.labels or {}).get("nvidia.com/gpu.product")
+            except Exception as e:
+                logger.debug(f"Failed to read the shared GPU type from node: {e}")
 
         # Collect CPU metrics if enabled
         cpu_info: Optional[CPUInfo] = None
@@ -683,6 +692,8 @@ class ScanOrchestrator:
         resource_info = ResourceInfo(
             replicas=deployment.replicas,
             gpus=gpu_infos,
+            gpu_without_request=deployment.gpu_without_request or None,
+            node_gpu_type=node_gpu_type,
             cpu=cpu_info,
             gpu_memory_utilization=None,
             cpu_request=deployment.cpu_request,
@@ -855,6 +866,19 @@ class ScanOrchestrator:
         
         return modelspec
     
+    def _get_pod_node(self, deployment: InferenceDeployment) -> Optional[V1Node]:
+        """The node running the deployment's first pod, or None."""
+        pods = self.k8s_client.list_pods(
+            namespace=deployment.namespace,
+            field_selector=f"metadata.name={deployment.pod_names[0]}",
+        )
+        if not pods or not pods[0].spec or not pods[0].spec.node_name:
+            return None
+        node_name = pods[0].spec.node_name
+        return next(
+            (n for n in self.k8s_client.list_nodes() if n.metadata.name == node_name), None
+        )
+
     def _parse_config(
         self,
         deployment: InferenceDeployment,
