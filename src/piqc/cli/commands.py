@@ -267,7 +267,7 @@ def main() -> None:
     default=False,
     help="Use today's GPU prices (on-demand and spot) instead of the built-in table. "
     "Downloads the United Compute price list from GitHub; sends nothing about your "
-    "cluster. --gpu-cost still wins.",
+    "cluster. Only the table output shows costs. --gpu-cost still wins.",
 )
 @click.option(
     "--contribute-benchmarks",
@@ -488,6 +488,12 @@ def scan(
                 f"(TGI / Triton / other). Run with --verbose to inspect.[/yellow]"
             )
             console.print()
+
+        if live_prices and result.modelspecs and output_format != "table":
+            print_info(
+                f"--live-prices has no effect with --format {output_format}: "
+                "costs are only in the table output"
+            )
 
         # yaml/json write only modelspec files, so show the idle capacity here.
         if not result.modelspecs and output_format != "table":

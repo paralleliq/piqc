@@ -144,11 +144,36 @@ class TestPriceList:
         with pytest.raises(ValueError, match="unexpected price list format"):
             _prices(row)
 
+
+
+class TestDownload:
+    def _fetch(self, chunks, clock=None, status=None, timeout=7):
+        with patch("piqc.pricing.requests.get") as get, \
+                patch("piqc.pricing.time.monotonic", side_effect=clock or (lambda: 0.0)):
+            response = get.return_value.__enter__.return_value
+            response.iter_content.return_value = iter(chunks)
+            response.raise_for_status.side_effect = status
+            return fetch_live_prices(timeout=timeout), get
+
     def test_request_says_nothing_about_the_cluster(self):
-        with patch("piqc.pricing.requests.get") as get:
-            get.return_value.text = "\n".join([HEADER, *OFFERS])
-            fetch_live_prices(timeout=7)
-        get.assert_called_once_with(PRICES_URL, timeout=7)
+        text = "\n".join([HEADER, *OFFERS]).encode()
+        prices, get = self._fetch([text[:100], text[100:]])
+        assert prices.price("gcp", _labels("g2-standard-4", "us-central1"), None) == 0.71
+        get.assert_called_once_with(PRICES_URL, timeout=7, stream=True)
+
+    def test_http_error_is_raised(self):
+        text = "\n".join([HEADER, *OFFERS]).encode()
+        with pytest.raises(requests.HTTPError):
+            self._fetch([text], status=requests.HTTPError("503"))
+
+    def test_too_big_is_refused(self):
+        with pytest.raises(ValueError, match="too big"):
+            self._fetch(b"x" * 1_000_000 for _ in range(100))
+
+    def test_slow_download_is_stopped(self):
+        seconds = iter(range(0, 1000, 5))
+        with pytest.raises(requests.Timeout):
+            self._fetch((b"x" for _ in range(100)), clock=lambda: next(seconds))
 
 
 def _node(name, spot=False, region="us-central1"):
@@ -235,6 +260,35 @@ class TestTable:
         assert "$12.00/day" in out
         assert "idle node(s) on spot" not in out
 
+    def test_node_cost_is_not_reported_as_a_built_in_rate(self):
+        node = UnallocatedNodeInfo(
+            node_name="n", gpu_type="L4", total_gpus=1, allocated_gpus=0, unallocated_gpus=1,
+        )
+        out = _render(self._spec(), 0.42, nodes=[node], node_cost_override=3.0)
+        assert "$72.00/day" in out
+        assert "No live price" not in out
+        assert "United Compute" in out
+
+    def test_gpu_cost_leaves_no_price_notes(self):
+        out = _render(self._spec(), None, gpu_cost_override=9.0)
+        assert "No live price" not in out
+
+    def test_fragmented_node_price(self):
+        node = UnallocatedNodeInfo(
+            node_name="n", gpu_type="L4", total_gpus=4, allocated_gpus=3, unallocated_gpus=1,
+            capacity_type="spot", gpu_price=0.5,
+        )
+        spec = self._spec()
+        spec.resources.gpus = spec.resources.gpus * 2  # needs 2, the node has 1 left
+        orch = ScanOrchestrator(k8s_client=MagicMock())
+        orch.k8s_client.list_all_pods.return_value = []
+        (fragmented,) = orch._analyze_fragmentation([node], [spec])
+        assert fragmented.gpu_price == 0.5
+        out = _render(spec, 0.42, nodes=[node], fragmented_nodes=[fragmented])
+        line = next(line for line in out.splitlines() if "Fragmented nodes" in line)
+        assert "$12.00/day" in line
+        assert "idle node(s) on spot" not in out
+
     def test_misplacement_never_exceeds_the_live_cost(self):
         spec = create_test_modelspec(model_name="org/tiny-3B", gpu_type="H100-PCIE-80GB", gpu_count=1)
         gen = TableGenerator(Console(file=StringIO()))
@@ -247,13 +301,13 @@ class TestTable:
 
 
 class TestCli:
-    def _run(self, args, fetch):
+    def _run(self, args, fetch, result=None):
         k8s = MagicMock()
         k8s.get_connection_info.return_value = {"context": "ctx", "cluster": "c"}
         with patch.object(commands, "K8sClient", return_value=k8s), \
                 patch.object(commands, "fetch_live_prices", fetch), \
                 patch.object(commands, "ScanOrchestrator") as orch_cls:
-            orch_cls.return_value.scan.return_value = ScanResult()
+            orch_cls.return_value.scan.return_value = result or ScanResult()
             out = CliRunner().invoke(commands.scan, args)
         assert out.exit_code == 0, out.output
         return out, orch_cls.call_args.kwargs["prices"]
@@ -277,3 +331,29 @@ class TestCli:
         out, prices = self._run(["--live-prices"], MagicMock(side_effect=error))
         assert prices is None
         assert "using built-in prices" in out.output
+
+    @pytest.mark.parametrize("output_format", ["table", "json"])
+    def test_prices_are_credited_in_the_output(self, output_format, tmp_path):
+        result = ScanResult()
+        result.unallocated_nodes = [
+            UnallocatedNodeInfo(
+                node_name="n", gpu_type="L4", total_gpus=1, allocated_gpus=0, unallocated_gpus=1,
+                gpu_price=0.5,
+            )
+        ]
+        out, _ = self._run(
+            ["--live-prices", "--format", output_format, "-o", str(tmp_path)],
+            MagicMock(return_value=_prices()), result,
+        )
+        assert "$12.00/day" in out.output
+        assert "United Compute GPU Price Tracker (CC BY 4.0)" in out.output
+
+    def test_says_when_the_format_shows_no_prices(self, tmp_path):
+        notice = "--live-prices has no effect with --format json"
+        result = ScanResult()
+        result.modelspecs = [create_test_modelspec()]
+        fetch = MagicMock(return_value=_prices())
+        out, _ = self._run(["--live-prices", "--format", "json", "-o", str(tmp_path)], fetch, result)
+        assert notice in out.output
+        out, _ = self._run(["--live-prices"], fetch, result)
+        assert notice not in out.output
