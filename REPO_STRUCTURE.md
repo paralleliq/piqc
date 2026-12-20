@@ -18,7 +18,7 @@ piqc/
 ├── piqc-test-outputs/              # Sample scan outputs for reference/testing
 ├── rbac/                           # Kubernetes RBAC manifests
 ├── src/piqc/                       # All Python source code
-├── tests/                          # Test suite (unit + integration)
+├── tests/                          # Test suite (unit, end to end, integration)
 │
 ├── .gitignore                      # Git ignore rules
 ├── CHANGELOG.md                    # Version history and release notes
@@ -103,6 +103,8 @@ tests/
 │   ├── test_generators.py          # YAML, JSON, table, PIQC output generators
 │   ├── test_models.py              # Pydantic model validation
 │   └── test_parsers.py             # vLLM argument parser
+│
+├── e2e/                            # End-to-end test on kind with fake GPUs, run by CI
 │
 └── integration/                    # Integration tests — requires cluster or mock containers
     ├── __init__.py

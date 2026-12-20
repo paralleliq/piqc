@@ -9,6 +9,7 @@ How it fits with the other test layers:
 
 - `tests/unit/`: logic and parsing with mocked Kubernetes clients. Every commit.
 - `tests/integration/`: the collection mechanism against a `kind` cluster with mock containers. No GPU.
+- `tests/e2e/`: the piqc image against a `kind` cluster with fake GPUs, vLLM and dcgm-exporter. Every pull request, and before every release.
 - `tests/hardware/`: pytest suites for specific rules on a GPU cluster you already have.
 - `tests/cluster/` (this directory): builds its own cluster from nothing, runs the
   real engines (vLLM, SGLang, vLLM under Ray, the helm CronJob, DCGM Exporter)
