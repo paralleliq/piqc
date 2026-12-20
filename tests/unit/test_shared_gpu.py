@@ -1,7 +1,8 @@
 """Deployments that use a GPU without an nvidia.com/gpu request (#96)."""
 
+import json
 from io import StringIO
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from kubernetes.client import (
@@ -18,6 +19,7 @@ from kubernetes.client import (
 from rich.console import Console
 
 from piqc.core.orchestrator import ScanOrchestrator
+from piqc.generators.piqc_generator import PIQCGenerator
 from piqc.generators.table_generator import TableGenerator
 from piqc.models.modelspec import GPUInfo
 
@@ -62,7 +64,7 @@ def _pod(name, runtime_class="nvidia", gpus=None, limits=None, init_limits=None)
     )
 
 
-def _scan(pods, labels=None):
+def _scan(pods, labels=None, runtime=False):
     k8s = MagicMock(cluster_name="c", context="c")
     k8s.list_namespaces.return_value = ["ai"]
     k8s.list_nodes.return_value = [_node(labels)]
@@ -74,7 +76,7 @@ def _scan(pods, labels=None):
         return pods
 
     k8s.list_pods.side_effect = list_pods
-    return ScanOrchestrator(k8s_client=k8s, enable_exec=False, workers=1).scan()
+    return ScanOrchestrator(k8s_client=k8s, enable_exec=False, enable_runtime_collection=runtime, workers=1).scan()
 
 
 def _table(specs):
@@ -149,3 +151,58 @@ class TestSharedGpu:
         out = _table([spec])
         assert "1xL4" in out and "$0.80" in out
         assert "N/A*" not in out and "not included above" not in out
+
+
+class TestSharedGpuDcgm:
+    """Whole-GPU DCGM figures on the workloads that share the GPU (#99)."""
+
+    def _facts(self, tmp_path, pods, dcgm_text):
+        with patch("piqc.core.orchestrator.discover_vllm_service", return_value=None), \
+                patch("piqc.core.orchestrator.discover_dcgm_exporter", return_value={"spark": "http://10.0.0.1:9400"}), \
+                patch("piqc.collectors.dcgm_collector.requests.get") as get:
+            get.return_value.text = dcgm_text
+            result = _scan(pods, GB10, runtime=True)
+        with open(PIQCGenerator().generate(result.modelspecs, str(tmp_path))) as f:
+            return [obj["facts"] for obj in json.load(f)["objects"]]
+
+    def test_every_sharing_workload_gets_the_gpu_under_node_gpu(self, tmp_path):
+        text = (
+            'DCGM_FI_PROF_SM_UTIL_RATIO{gpu="0",UUID="a"} 0.35\n'
+            'DCGM_FI_PROF_DRAM_UTIL_RATIO{gpu="0",UUID="a"} 0.2\n'
+        )
+        all_facts = self._facts(tmp_path, [_pod("phi"), _pod("qwen")], text)
+        assert len(all_facts) == 2
+        for facts in all_facts:
+            assert facts["node.gpu.smActivePct"]["value"] == 35.0
+            assert facts["node.gpu.dramActivePct"]["value"] == 20.0
+            assert "node.gpu.tensorActivePct" not in facts
+            assert not [key for key in facts if key.startswith("obs.gpu.")]
+
+    def test_tensor_activity_is_sent(self, tmp_path):
+        text = 'DCGM_FI_PROF_TENSOR_UTIL_RATIO{gpu="0",UUID="a"} 0.15\n'
+        (facts,) = self._facts(tmp_path, [_pod("phi")], text)
+        assert facts["node.gpu.tensorActivePct"]["value"] == 15.0
+
+    def test_node_whose_exporter_fails_makes_it_unknown(self):
+        """Two replicas on two nodes, one scrape fails: the other node's GPU
+        must not stand in for both."""
+        pods = [_pod("phi"), _pod("phi")]
+        pods[1].metadata.name = "phi-abc12-other"
+        pods[1].spec.node_name = "spark-2"
+        text = 'DCGM_FI_PROF_SM_UTIL_RATIO{gpu="0",UUID="a"} 0.35\n'
+        exporters = {"spark": "http://a:9400", "spark-2": "http://b:9400"}
+        for scrapes, expected in (
+            ({"http://a:9400": text, "http://b:9400": text}, 35.0),
+            ({"http://a:9400": text}, None),
+        ):
+            with patch("piqc.core.orchestrator.discover_vllm_service", return_value=None), \
+                    patch("piqc.core.orchestrator.discover_dcgm_exporter", return_value=exporters), \
+                    patch("piqc.collectors.dcgm_collector.DCGMCollector.scrape", side_effect=scrapes.get):
+                (spec,) = _scan(pods, GB10, runtime=True).modelspecs
+            node_dcgm = spec.runtime_state.node_dcgm if spec.runtime_state else None
+            assert (node_dcgm.sm_active_pct if node_dcgm else None) == expected
+
+    def test_workload_with_a_request_does_not_get_node_figures(self, tmp_path):
+        text = 'DCGM_FI_PROF_SM_UTIL_RATIO{gpu="0",UUID="a",pod="other",namespace="ai"} 0.35\n'
+        (facts,) = self._facts(tmp_path, [_pod("phi", gpus="1")], text)
+        assert not [key for key in facts if key.endswith("ActivePct")]
