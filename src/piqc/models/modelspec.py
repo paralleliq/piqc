@@ -228,6 +228,19 @@ class ResourceInfo(BaseModel):
 
     replicas: int = Field(..., description="Number of pod replicas")
     gpus: list[GPUInfo] = Field(default_factory=list, description="GPU information")
+    gpu_without_request: Optional[bool] = Field(
+        None,
+        alias="gpuWithoutRequest",
+        description="The pod uses the GPU through the NVIDIA runtime without an "
+        "nvidia.com/gpu request (shared GPU), so its share of the GPU is unknown "
+        "and `gpus` is empty",
+    )
+    node_gpu_type: Optional[str] = Field(
+        None,
+        alias="nodeGpuType",
+        description="GPU type of the node (nvidia.com/gpu.product label), "
+        "only set with gpuWithoutRequest",
+    )
     cpu: Optional[CPUInfo] = Field(None, description="Real-time CPU utilization")
     gpu_memory_utilization: Optional[float] = Field(
         None,
@@ -425,17 +438,17 @@ class DCGMRuntimeState(BaseModel):
     tensor_active_pct: Optional[float] = Field(
         None,
         alias="tensorActivePct",
-        description="DCGM_FI_PROF_PIPE_TENSOR_ACTIVE -- the real compute-bound signal",
+        description="DCGM_FI_PROF_PIPE_TENSOR_ACTIVE (TENSOR_UTIL_RATIO since exporter 4.9) -- the real compute-bound signal",
     )
     dram_active_pct: Optional[float] = Field(
         None,
         alias="dramActivePct",
-        description="DCGM_FI_PROF_DRAM_ACTIVE -- the real memory-bandwidth-bound signal",
+        description="DCGM_FI_PROF_DRAM_ACTIVE (DRAM_UTIL_RATIO since 4.9) -- the real memory-bandwidth-bound signal",
     )
     sm_active_pct: Optional[float] = Field(
         None,
         alias="smActivePct",
-        description="DCGM_FI_PROF_SM_ACTIVE -- finer-grained equivalent of nvidia-smi's utilization.gpu",
+        description="DCGM_FI_PROF_SM_ACTIVE (SM_UTIL_RATIO since 4.9) -- finer-grained equivalent of nvidia-smi's utilization.gpu",
     )
 
 
@@ -447,6 +460,12 @@ class RuntimeState(BaseModel):
     vllm: Optional[VLLMRuntimeState] = Field(None, description="vLLM-specific runtime state")
     dcgm: Optional[DCGMRuntimeState] = Field(
         None, description="DCGM Exporter profiling state, if one was found"
+    )
+    node_dcgm: Optional[DCGMRuntimeState] = Field(
+        None,
+        alias="nodeDcgm",
+        description="The same figures for the node's whole GPU, when the workload "
+        "shares it without an nvidia.com/gpu request. Includes the other pods' load.",
     )
     collection_method: str = Field(
         "kubernetes-only",
@@ -579,6 +598,9 @@ class InferenceDeployment(BaseModel):
     
     # Resource specifications
     gpu_count: int = Field(0, description="Number of GPUs requested")
+    gpu_without_request: bool = Field(
+        False, description="Uses the GPU through the NVIDIA runtime with no GPU request"
+    )
     cpu_request: Optional[str] = Field(None, description="CPU request")
     memory_request: Optional[str] = Field(None, description="Memory request")
 
