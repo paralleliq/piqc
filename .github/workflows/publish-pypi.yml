@@ -6,16 +6,21 @@ on:
       - "v*"
 
 jobs:
+  e2e:
+    uses: ./.github/workflows/e2e.yml
+
+  # Nothing reaches PyPI unless the end-to-end test passed on this tag
   build-and-publish:
+    needs: e2e
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write  # required for PyPI Trusted Publishing (OIDC) — no API token needed
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
