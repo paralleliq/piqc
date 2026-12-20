@@ -425,17 +425,17 @@ class DCGMRuntimeState(BaseModel):
     tensor_active_pct: Optional[float] = Field(
         None,
         alias="tensorActivePct",
-        description="DCGM_FI_PROF_PIPE_TENSOR_ACTIVE -- the real compute-bound signal",
+        description="DCGM_FI_PROF_PIPE_TENSOR_ACTIVE (TENSOR_UTIL_RATIO since exporter 4.9) -- the real compute-bound signal",
     )
     dram_active_pct: Optional[float] = Field(
         None,
         alias="dramActivePct",
-        description="DCGM_FI_PROF_DRAM_ACTIVE -- the real memory-bandwidth-bound signal",
+        description="DCGM_FI_PROF_DRAM_ACTIVE (DRAM_UTIL_RATIO since 4.9) -- the real memory-bandwidth-bound signal",
     )
     sm_active_pct: Optional[float] = Field(
         None,
         alias="smActivePct",
-        description="DCGM_FI_PROF_SM_ACTIVE -- finer-grained equivalent of nvidia-smi's utilization.gpu",
+        description="DCGM_FI_PROF_SM_ACTIVE (SM_UTIL_RATIO since 4.9) -- finer-grained equivalent of nvidia-smi's utilization.gpu",
     )
 
 
