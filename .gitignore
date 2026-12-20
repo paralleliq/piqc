@@ -86,6 +86,7 @@ output/
 !tests/fixtures/*.yaml
 !tests/fixtures/*.yml
 !tests/integration/**/*.yaml
+!tests/e2e/*.yaml
 !tests/integration/**/*.yml
 !tests/hardware/**/*.yaml
 !tests/hardware/**/*.yml

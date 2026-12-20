@@ -1,0 +1,145 @@
+# What piqc scans. Every pod runs fakes.py from the piqc image, so nothing
+# else is pulled. run.sh creates the namespaces and the "fakes"
+# ConfigMap. Node names are kind's own: <cluster>-worker and <cluster>-worker2.
+# vLLM with a GPU of its own, on the node with two. A StatefulSet, so the pod
+# is always vllm-0: the fake exporter labels its GPU with that name.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: vllm, namespace: inference}
+spec:
+  serviceName: vllm
+  selector: {matchLabels: {app: vllm}}
+  template:
+    metadata: {labels: {app: vllm}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: piqc-e2e-worker2}
+      containers:
+        - name: vllm
+          image: piqc:e2e
+          imagePullPolicy: Never
+          command: [python, /fakes/fakes.py]
+          args: [vllm, serve, --model, meta-llama/Llama-3.1-8B-Instruct, --port, "8000", --gpu-memory-utilization, "0.9"]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 2}
+          resources: {limits: {nvidia.com/gpu: 1}}
+          volumeMounts: [{name: fakes, mountPath: /fakes}]
+      volumes: [{name: fakes, configMap: {name: fakes}}]
+---
+# The same server using a GPU it never requested, on the one-GPU node.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: shared-one-gpu, namespace: inference}
+spec:
+  selector: {matchLabels: {app: vllm, e2e: shared-one-gpu}}
+  template:
+    metadata: {labels: {app: vllm, e2e: shared-one-gpu}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: piqc-e2e-worker}
+      containers:
+        - name: vllm
+          image: piqc:e2e
+          imagePullPolicy: Never
+          command: [python, /fakes/fakes.py]
+          args: [vllm, serve, --model, meta-llama/Llama-3.1-8B-Instruct, --port, "8000", --gpu-memory-utilization, "0.3"]
+          env: [{name: NVIDIA_VISIBLE_DEVICES, value: all}]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 2}
+          volumeMounts: [{name: fakes, mountPath: /fakes}]
+      volumes: [{name: fakes, configMap: {name: fakes}}]
+---
+# And on the two-GPU node, where nothing says which GPU it uses.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: shared-two-gpus, namespace: inference}
+spec:
+  selector: {matchLabels: {app: vllm, e2e: shared-two-gpus}}
+  template:
+    metadata: {labels: {app: vllm, e2e: shared-two-gpus}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: piqc-e2e-worker2}
+      containers:
+        - name: vllm
+          image: piqc:e2e
+          imagePullPolicy: Never
+          command: [python, /fakes/fakes.py]
+          args: [vllm, serve, --model, meta-llama/Llama-3.1-8B-Instruct, --port, "8000", --gpu-memory-utilization, "0.3"]
+          env: [{name: NVIDIA_VISIBLE_DEVICES, value: all}]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 2}
+          volumeMounts: [{name: fakes, mountPath: /fakes}]
+      volumes: [{name: fakes, configMap: {name: fakes}}]
+---
+# Not an inference server: piqc must leave it out.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: inference}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - {name: web, image: piqc:e2e, imagePullPolicy: Never, command: [python, -m, http.server, "8000"]}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: dcgm-exporter, namespace: gpu-system}
+spec:
+  selector: {matchLabels: {app: dcgm-exporter}}
+  template:
+    metadata: {labels: {app: dcgm-exporter}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: dcgm-exporter
+          image: piqc:e2e
+          imagePullPolicy: Never
+          command: [python, /fakes/fakes.py, dcgm]
+          env:
+            - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+            - {name: TWO_GPU_NODE, value: piqc-e2e-worker2}
+            - {name: DCGM_NAMES, value: new}
+          ports: [{name: metrics, containerPort: 9400}]
+          readinessProbe: {httpGet: {path: /metrics, port: 9400}, periodSeconds: 2}
+          volumeMounts: [{name: fakes, mountPath: /fakes}]
+      volumes: [{name: fakes, configMap: {name: fakes}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dcgm-exporter, namespace: gpu-system}
+spec: {selector: {app: dcgm-exporter}, ports: [{name: metrics, port: 9400}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prices, namespace: gpu-system}
+spec:
+  selector: {matchLabels: {app: prices}}
+  template:
+    metadata: {labels: {app: prices}}
+    spec:
+      containers:
+        - name: prices
+          image: piqc:e2e
+          imagePullPolicy: Never
+          command: [python, /fakes/fakes.py, prices]
+          readinessProbe: {httpGet: {path: /offers.csv, port: 8080}, periodSeconds: 2}
+          volumeMounts: [{name: fakes, mountPath: /fakes}]
+      volumes: [{name: fakes, configMap: {name: fakes}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prices, namespace: gpu-system}
+spec: {selector: {app: prices}, ports: [{port: 8080}]}
+---
+# piqc itself, with the permissions from deploy/rbac.yaml.
+apiVersion: v1
+kind: Pod
+metadata: {name: scanner, namespace: paralleliq-scan}
+spec:
+  serviceAccountName: piqc
+  containers:
+    - name: piqc
+      image: piqc:e2e
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+      env: [{name: COLUMNS, value: "220"}, {name: PIQC_NO_LEAD_CAPTURE, value: "1"}]
