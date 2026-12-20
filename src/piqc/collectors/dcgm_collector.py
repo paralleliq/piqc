@@ -19,6 +19,8 @@ DCGM versions, or profiling disabled in config) all degrade to "no facts,"
 never a guess and never a scan-blocking error.
 """
 
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -44,9 +46,16 @@ _SCRAPE_CONNECT_TIMEOUT_SECONDS = 3
 # DCGM profiling field names -- ratios in [0, 1] in the exporter's own
 # output, converted to percentages here to match this codebase's other
 # *Pct fact conventions (obs.gpu.utilAvgPct, etc.).
-_TENSOR_ACTIVE_METRIC = "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE"
-_DRAM_ACTIVE_METRIC = "DCGM_FI_PROF_DRAM_ACTIVE"
-_SM_ACTIVE_METRIC = "DCGM_FI_PROF_SM_ACTIVE"
+_TENSOR_ACTIVE_METRIC = "DCGM_FI_PROF_TENSOR_UTIL_RATIO"
+_DRAM_ACTIVE_METRIC = "DCGM_FI_PROF_DRAM_UTIL_RATIO"
+_SM_ACTIVE_METRIC = "DCGM_FI_PROF_SM_UTIL_RATIO"
+
+# Names before dcgm-exporter 4.9.0 -> the ones above. Same fields and units.
+_RENAMED_METRICS = {
+    "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE": _TENSOR_ACTIVE_METRIC,
+    "DCGM_FI_PROF_DRAM_ACTIVE": _DRAM_ACTIVE_METRIC,
+    "DCGM_FI_PROF_SM_ACTIVE": _SM_ACTIVE_METRIC,
+}
 
 
 # Labels DCGM Exporter adds to each GPU's samples in Kubernetes mode,
@@ -183,21 +192,64 @@ class DCGMCollector:
         pods = set(pod_names)
         samples: dict[str, list[float]] = {}
         for text in metrics_texts:
-            for line in text.splitlines():
-                match = self._parser.METRIC_LINE_PATTERN.match(line.strip())
-                if not match:
-                    continue
-                labels = dict(self._parser.LABEL_PATTERN.findall(match.group("labels") or ""))
+            for name, labels, value in self._samples(text):
                 pod = next((labels[k] for k in _POD_LABELS if labels.get(k)), None)
                 pod_namespace = next((labels[k] for k in _NAMESPACE_LABELS if labels.get(k)), None)
                 if pod not in pods or pod_namespace != namespace:
                     continue
-                try:
-                    value = float(match.group("value"))
-                except ValueError:
-                    continue
-                samples.setdefault(match.group("name"), []).append(value)
+                samples.setdefault(name, []).append(value)
 
+        return self._to_metrics(samples)
+
+    def collect_shared_gpu(self, metrics_texts: list[str]) -> DCGMProfilingMetrics:
+        """Whole-GPU figures for a workload that shares a GPU without
+        requesting it, so no sample carries its pod's label. Takes one scrape
+        per node the workload runs on. Only nodes with a single GPU count: on
+        the others nothing says which GPU the workload is on. Unavailable if
+        any node can't be used (several GPUs, or split into MIG instances), and
+        a metric is left out unless every node has it."""
+        samples: dict[str, list[float]] = {}
+        names_per_node: list[set[str]] = []
+        for text in metrics_texts:
+            gpus = set()
+            names = set()
+            for name, labels, value in self._samples(text):
+                if "gpu" not in labels:
+                    continue
+                if labels.get("GPU_I_ID"):
+                    return DCGMProfilingMetrics(available=False)
+                gpus.add(labels["gpu"])
+                names.add(name)
+                samples.setdefault(name, []).append(value)
+            if len(gpus) != 1:
+                return DCGMProfilingMetrics(available=False)
+            names_per_node.append(names)
+        return self._to_metrics({
+            name: values for name, values in samples.items()
+            if all(name in names for names in names_per_node)
+        })
+
+    def _samples(self, text: str) -> Iterator[tuple[str, dict[str, str], float]]:
+        """(name, labels, value) of every sample in a /metrics text, under the
+        metrics' current names."""
+        # Old names this exporter also sends under the new one: skip them
+        duplicated = {
+            old for old, new in _RENAMED_METRICS.items()
+            if re.search(rf"^{new}\{{", text, re.MULTILINE)
+        }
+        for line in text.splitlines():
+            match = self._parser.METRIC_LINE_PATTERN.match(line.strip())
+            if not match or match.group("name") in duplicated:
+                continue
+            try:
+                value = float(match.group("value"))
+            except ValueError:
+                continue
+            labels = dict(self._parser.LABEL_PATTERN.findall(match.group("labels") or ""))
+            name = match.group("name")
+            yield _RENAMED_METRICS.get(name, name), labels, value
+
+    def _to_metrics(self, samples: dict[str, list[float]]) -> DCGMProfilingMetrics:
         tensor_active = self._average(samples.get(_TENSOR_ACTIVE_METRIC))
         dram_active = self._average(samples.get(_DRAM_ACTIVE_METRIC))
         sm_active = self._average(samples.get(_SM_ACTIVE_METRIC))

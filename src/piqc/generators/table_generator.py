@@ -252,6 +252,7 @@ class TableGenerator:
         any_unknown = False
         any_stale = False
         any_spot = False
+        any_shared = False
         for spec in modelspecs:
             model_name = spec.model.name or spec.metadata.name
             if len(model_name) > 30:
@@ -279,7 +280,12 @@ class TableGenerator:
             cpt_str = f"${cpt:.4f}" if cpt is not None else "[dim]N/A[/dim]"
 
             is_misplaced, _, _ = self._compute_misplacement(spec, gpu_cost_override)
-            if is_misplaced:
+            if self._is_shared_without_request(spec):
+                # Its share of the GPU is unknown, so say why instead of a bare N/A
+                any_shared = True
+                gpu_info = f"{spec.resources.node_gpu_type or 'N/A'}*"
+                gpu_util = mfu_str = cpt_str = cost_str = idle_str = "[dim]N/A*[/dim]"
+            elif is_misplaced:
                 any_misplaced = True
                 gpu_info = f"{gpu_info} [yellow]⚠[/yellow]"
             else:
@@ -305,7 +311,7 @@ class TableGenerator:
 
         self.console.print()
         self.console.print(table)
-        if any_misplaced or any_unknown or any_stale or any_spot:
+        if any_misplaced or any_unknown or any_stale or any_spot or any_shared:
             legend = []
             if any_misplaced:
                 legend.append("[yellow]⚠[/yellow] tier larger than this model requires")
@@ -315,6 +321,8 @@ class TableGenerator:
                 legend.append(f"[yellow]Age[/yellow] running {_STALE_AGE_DAYS}+ days — confirm it's still needed")
             if any_spot:
                 legend.append("[yellow]spot*[/yellow] spot node priced at the on-demand list rate (an upper bound)")
+            if any_shared:
+                legend.append("* uses the GPU without an nvidia.com/gpu request (shared GPU) — its share is unknown")
             self.console.print(f"  [dim]{'   ·   '.join(legend)}[/dim]")
         self.print_waste_summary(
             modelspecs, gpu_cost_override, unallocated_nodes, node_cost_override,
@@ -460,6 +468,11 @@ class TableGenerator:
             and placement.capacity_type == "spot"
             and placement.gpu_price is None
         )
+
+    @staticmethod
+    def _is_shared_without_request(spec: ModelSpec) -> bool:
+        """True if the deployment uses a GPU that piqc can't attribute to it."""
+        return bool(spec.resources.gpu_without_request) and not spec.resources.gpus
 
     def _estimate_gpu_peak_tflops(self, gpu_type: str) -> float:
         """Return theoretical peak TFLOPS (bf16) for a single GPU."""
@@ -754,6 +767,13 @@ class TableGenerator:
         if self.prices_updated_at is not None and gpu_cost_override is None:
             priced_nodes = (unallocated_nodes or []) if node_cost_override is None else []
             lines.extend(self._live_price_notes(modelspecs, priced_nodes))
+
+        shared = sum(1 for spec in modelspecs if self._is_shared_without_request(spec))
+        if shared > 0:
+            lines.append(
+                f"\n  [dim]{shared} deployment(s) use a GPU without an nvidia.com/gpu request"
+                f" — their cost is not included above[/dim]"
+            )
 
         if missing_util > 0:
             lines.append(

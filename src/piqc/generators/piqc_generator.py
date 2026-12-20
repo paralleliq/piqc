@@ -44,6 +44,11 @@ logger = get_logger(__name__)
 # finished in the scrape window; fewer gives a coarse rate (LOW).
 MIN_COMPLETIONS_FOR_RPS = 5
 
+# Same for obs.requestLatency.*: with fewer requests than this, none is expected
+# above the percentile and it is just the slowest request seen.
+MIN_COMPLETIONS_FOR_P95 = 20
+MIN_COMPLETIONS_FOR_P99 = 100
+
 
 # An image tag that names a version: v0.34.0, 0.34.0, 0.34.0-cu128,
 # 0.6.3.post1. Tags like latest, nightly, main or a sha don't match.
@@ -876,6 +881,27 @@ class PIQCGenerator:
                     units="W",
                 )
 
+        # node.gpu.*ActivePct: the node's whole GPU, for a workload that shares
+        # it without a request. Not obs.gpu.*, which is the workload's own GPUs.
+        node_dcgm = spec.runtime_state.node_dcgm if spec.runtime_state else None
+        if node_dcgm and node_dcgm.available:
+            for fact_key, value in (
+                ("node.gpu.tensorActivePct", node_dcgm.tensor_active_pct),
+                ("node.gpu.dramActivePct", node_dcgm.dram_active_pct),
+                ("node.gpu.smActivePct", node_dcgm.sm_active_pct),
+            ):
+                if value is not None:
+                    facts[fact_key] = FactValue(
+                        value=value,
+                        source=Source(
+                            type=SourceType.HTTP_METRICS,
+                            method="GET /metrics (DCGM Exporter)",
+                        ),
+                        data_confidence=Confidence.MEDIUM,
+                        observed_at=self._timestamp,
+                        units="%",
+                    )
+
         cpu = spec.resources.cpu
         if cpu is not None:
             # obs.cpu.utilAvgPct (optional extended)
@@ -1010,6 +1036,13 @@ class PIQCGenerator:
                     units="ms",
                 )
 
+            # vLLM records one end-to-end latency per finished request, so these
+            # percentiles are only as good as the number that finished. TPOT
+            # above has one sample per generated token, so it doesn't apply there.
+            finished = vllm.requests_finished_in_window
+            p95_enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_P95
+            p99_enough = finished is not None and finished >= MIN_COMPLETIONS_FOR_P99
+
             # obs.requestLatency.p95Ms (End-to-end latency p95 in milliseconds)
             if vllm.e2e_p95 is not None:
                 facts["obs.requestLatency.p95Ms"] = FactValue(
@@ -1018,7 +1051,7 @@ class PIQCGenerator:
                         type=SourceType.HTTP_METRICS,
                         method="GET /metrics",
                     ),
-                    data_confidence=Confidence.MEDIUM,
+                    data_confidence=Confidence.MEDIUM if p95_enough else Confidence.LOW,
                     observed_at=vllm.collection_timestamp or self._timestamp,
                     units="ms",
                 )
@@ -1031,7 +1064,7 @@ class PIQCGenerator:
                         type=SourceType.HTTP_METRICS,
                         method="GET /metrics",
                     ),
-                    data_confidence=Confidence.MEDIUM,
+                    data_confidence=Confidence.MEDIUM if p99_enough else Confidence.LOW,
                     observed_at=vllm.collection_timestamp or self._timestamp,
                     units="ms",
                 )
@@ -1128,7 +1161,6 @@ class PIQCGenerator:
             # The short window only sees whole completions, so: none finished
             # while requests are in flight means unknown (long requests), not
             # 0; a few finished gives a rough rate (LOW).
-            finished = vllm.requests_finished_in_window
             in_flight = (vllm.requests_running or 0) + (vllm.requests_waiting or 0)
             if vllm.requests_per_sec is not None and not (finished == 0 and in_flight > 0):
                 idle = finished == 0 and in_flight == 0

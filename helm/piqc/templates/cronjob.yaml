@@ -44,6 +44,8 @@ spec:
                 - --cluster-id
                 - {{ .Values.clusterId | quote }}
               env:
+                - name: PIQC_METRICS_WINDOW
+                  value: {{ .Values.metricsWindow | quote }}
                 - name: PIQC_API_KEY
                   valueFrom:
                     secretKeyRef:

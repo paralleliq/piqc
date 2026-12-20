@@ -21,6 +21,7 @@ from piqc.collectors.cpu_collector import CPUCollector
 from piqc.collectors.dcgm_collector import DCGMCollector, discover_dcgm_exporter
 from piqc.collectors.gpu_collector import GPUCollector, GPUMetrics
 from piqc.collectors.vllm_api_client import (
+    SCRAPE_INTERVAL_SECONDS,
     KubectlExecVLLMClient,
     VLLMAPIClient,
     VLLMRuntimeMetrics,
@@ -175,6 +176,19 @@ def capacity_type_from_labels(labels: Optional[dict[str, str]]) -> Optional[str]
     return None
 
 
+def _requests_nvidia_gpu(pod) -> bool:
+    """True if any container asks for a whole GPU, a shared one
+    (nvidia.com/gpu.shared) or a MIG instance (nvidia.com/mig-*)."""
+    for container in (pod.spec.containers or []) + (pod.spec.init_containers or []):
+        resources = container.resources
+        if not resources:
+            continue
+        for key in {**(resources.limits or {}), **(resources.requests or {})}:
+            if key.startswith(("nvidia.com/gpu", "nvidia.com/mig-")):
+                return True
+    return False
+
+
 def _uses_gpu_without_request(pod) -> bool:
     """True if a pod uses the GPU through the NVIDIA runtime without an
     nvidia.com/gpu request: runtimeClassName nvidia, or NVIDIA_VISIBLE_DEVICES
@@ -269,6 +283,7 @@ class ScanOrchestrator:
         workers: int = 5,
         timeout: int = 30,
         prices: Optional[LivePrices] = None,
+        metrics_window: float = SCRAPE_INTERVAL_SECONDS,
     ) -> None:
         """
         Initialize the orchestrator.
@@ -286,6 +301,7 @@ class ScanOrchestrator:
             workers: Number of parallel workers for scanning.
             timeout: Timeout for individual operations.
             prices: Live GPU prices. None uses the built-in table.
+            metrics_window: Seconds between the two /metrics scrapes.
         """
         self.k8s_client = k8s_client
         self.enable_exec = enable_exec
@@ -295,6 +311,7 @@ class ScanOrchestrator:
         self.workers = workers
         self.timeout = timeout
         self.prices = prices
+        self.metrics_window = metrics_window
 
         # Initialize components
         self.discovery = DeploymentDiscovery()
@@ -353,14 +370,19 @@ class ScanOrchestrator:
                 self._dcgm_scrapes[node_name] = self.dcgm_collector.scrape(url)
             return self._dcgm_scrapes[node_name]
 
+    def _get_dcgm_nodes(self, deployment: InferenceDeployment) -> set[Optional[str]]:
+        """Nodes running this deployment's pods; None stands for a pod whose
+        node isn't known."""
+        return {
+            self._dcgm_pod_nodes.get(f"{deployment.namespace}/{pod_name}")
+            for pod_name in deployment.pod_names
+        }
+
     def _get_dcgm_scrapes(self, deployment: InferenceDeployment) -> list[str]:
         """/metrics texts from the exporters on the nodes running this
         deployment's pods."""
         exporters = self._get_dcgm_exporters()
-        nodes = {
-            self._dcgm_pod_nodes.get(f"{deployment.namespace}/{pod_name}")
-            for pod_name in deployment.pod_names
-        }
+        nodes = self._get_dcgm_nodes(deployment)
         texts = [self._scrape_dcgm_node(node, exporters[node]) for node in sorted(n for n in nodes if n in exporters)]
         return [text for text in texts if text]
 
@@ -506,6 +528,11 @@ class ScanOrchestrator:
 
             deployment = self.discovery.analyze_pod(pod)
             if deployment:
+                deployment.gpu_without_request = (
+                    deployment.gpu_count == 0
+                    and not _requests_nvidia_gpu(pod)
+                    and _uses_gpu_without_request(pod)
+                )
                 deployments.append(deployment)
 
         return deployments
@@ -612,33 +639,37 @@ class ScanOrchestrator:
         # Fallback: if no GPU info from nvidia-smi, infer GPU type from node labels
         if not gpu_infos and deployment.gpu_count > 0:
             try:
-                pods = self.k8s_client.list_pods(
-                    namespace=deployment.namespace,
-                    field_selector=f"metadata.name={deployment.pod_names[0]}",
-                )
-                if pods and pods[0].spec and pods[0].spec.node_name:
-                    node_name = pods[0].spec.node_name
-                    all_nodes = self.k8s_client.list_nodes()
-                    nodes = [n for n in all_nodes if n.metadata.name == node_name]
-                    if nodes:
-                        node_labels = nodes[0].metadata.labels or {}
-                        gpu_type = (
-                            node_labels.get("nvidia.com/gpu.product")
-                            or node_labels.get("cloud.google.com/gke-accelerator")
-                            or node_labels.get("node.kubernetes.io/instance-type")
-                            or "unknown"
-                        )
-                        for i in range(deployment.gpu_count):
-                            gpu_infos.append(GPUInfo(
-                                index=i,
-                                type=gpu_type,
-                                memory_total=None,
-                                node=node_name,
-                            ))
-                        has_gpu_metrics = bool(gpu_infos)
-                        logger.debug(f"Inferred GPU type from node labels: {gpu_type}")
+                node = self._get_pod_node(deployment)
+                if node:
+                    node_labels = node.metadata.labels or {}
+                    gpu_type = (
+                        node_labels.get("nvidia.com/gpu.product")
+                        or node_labels.get("cloud.google.com/gke-accelerator")
+                        or node_labels.get("node.kubernetes.io/instance-type")
+                        or "unknown"
+                    )
+                    for i in range(deployment.gpu_count):
+                        gpu_infos.append(GPUInfo(
+                            index=i,
+                            type=gpu_type,
+                            memory_total=None,
+                            node=node.metadata.name,
+                        ))
+                    has_gpu_metrics = bool(gpu_infos)
+                    logger.debug(f"Inferred GPU type from node labels: {gpu_type}")
             except Exception as e:
                 logger.debug(f"Failed to infer GPU type from node: {e}")
+
+        # Shared GPU with no request: the node says which GPU model it is, but
+        # not how much of it this deployment uses, so gpu_infos stays empty.
+        node_gpu_type: Optional[str] = None
+        if deployment.gpu_without_request:
+            try:
+                node = self._get_pod_node(deployment)
+                if node:
+                    node_gpu_type = (node.metadata.labels or {}).get("nvidia.com/gpu.product")
+            except Exception as e:
+                logger.debug(f"Failed to read the shared GPU type from node: {e}")
 
         # Collect CPU metrics if enabled
         cpu_info: Optional[CPUInfo] = None
@@ -696,6 +727,8 @@ class ScanOrchestrator:
         resource_info = ResourceInfo(
             replicas=deployment.replicas,
             gpus=gpu_infos,
+            gpu_without_request=deployment.gpu_without_request or None,
+            node_gpu_type=node_gpu_type,
             cpu=cpu_info,
             gpu_memory_utilization=None,
             cpu_request=deployment.cpu_request,
@@ -736,12 +769,17 @@ class ScanOrchestrator:
                                 pod_name=pod_name,
                                 port=port,
                                 timeout=self.timeout,
+                                scrape_interval=self.metrics_window,
                                 container=deployment.container_name,
                             )
                             collection_method = "vllm-api-kubectl-exec"
                         else:
                             # Direct HTTP access
-                            api_client = VLLMAPIClient(access_method, timeout=self.timeout)
+                            api_client = VLLMAPIClient(
+                                access_method,
+                                timeout=self.timeout,
+                                scrape_interval=self.metrics_window,
+                            )
                             collection_method = "vllm-api"
                         
                         vllm_metrics = api_client.get_runtime_metrics()
@@ -801,9 +839,20 @@ class ScanOrchestrator:
         # nodes are scraped (cached per node per scan); here we keep only the
         # samples for this deployment's own pods.
         if self.enable_runtime_collection:
+            dcgm_scrapes = self._get_dcgm_scrapes(deployment)
             dcgm_metrics = self.dcgm_collector.collect(
-                self._get_dcgm_scrapes(deployment), deployment.namespace, deployment.pod_names
+                dcgm_scrapes, deployment.namespace, deployment.pod_names
             )
+            # A shared GPU isn't labelled with this deployment's pods; report
+            # the whole GPU's figures, kept apart from the per-workload ones.
+            # Only if every node was scraped: one must not stand in for another.
+            node_level = (
+                not dcgm_metrics.available
+                and deployment.gpu_without_request
+                and len(dcgm_scrapes) == len(self._get_dcgm_nodes(deployment))
+            )
+            if node_level:
+                dcgm_metrics = self.dcgm_collector.collect_shared_gpu(dcgm_scrapes)
             if dcgm_metrics.available:
                 dcgm_state = DCGMRuntimeState(
                     available=True,
@@ -812,7 +861,9 @@ class ScanOrchestrator:
                     sm_active_pct=dcgm_metrics.sm_active_pct,
                 )
                 if runtime_state is None:
-                    runtime_state = RuntimeState(collection_method="dcgm-exporter", dcgm=dcgm_state)
+                    runtime_state = RuntimeState(collection_method="dcgm-exporter")
+                if node_level:
+                    runtime_state.node_dcgm = dcgm_state
                 else:
                     runtime_state.dcgm = dcgm_state
 
@@ -868,6 +919,19 @@ class ScanOrchestrator:
         
         return modelspec
     
+    def _get_pod_node(self, deployment: InferenceDeployment) -> Optional[V1Node]:
+        """The node running the deployment's first pod, or None."""
+        pods = self.k8s_client.list_pods(
+            namespace=deployment.namespace,
+            field_selector=f"metadata.name={deployment.pod_names[0]}",
+        )
+        if not pods or not pods[0].spec or not pods[0].spec.node_name:
+            return None
+        node_name = pods[0].spec.node_name
+        return next(
+            (n for n in self.k8s_client.list_nodes() if n.metadata.name == node_name), None
+        )
+
     def _parse_config(
         self,
         deployment: InferenceDeployment,

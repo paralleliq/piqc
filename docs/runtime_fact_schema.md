@@ -40,6 +40,7 @@ Use this doc when picking up #8 (SGLang) or #9 (generic observability facts) —
 | GPU count/type/memory | `hardware.gpuCount`, `hardware.gpuType`, `hardware.gpuMemoryGB` |
 | GPU interconnect | `hardware.interconnect` |
 | GPU util/mem/temp/power (observed) | `obs.gpu.utilAvgPct`, `obs.gpu.memUtilAvgPct`, `obs.gpu.temperatureC`, `obs.gpu.powerDrawW` |
+| Activity of a shared GPU | `node.gpu.smActivePct`, `node.gpu.tensorActivePct`, `node.gpu.dramActivePct`: DCGM figures for the node's whole GPU, sent when the workload uses it without an `nvidia.com/gpu` request. They cover every pod on that GPU, so don't read them as this workload's own (that is `obs.gpu.*`) |
 | K8s replicas/CPU/memory/age | `k8s.replicas`, `k8s.cpuRequest`, `k8s.memoryRequest`, `k8s.ageHours` |
 | Endpoint port, autoscaling | `endpoint.httpPort`, `autoscaling.enabled`, `autoscaling.metricType` |
 
@@ -48,10 +49,10 @@ Use this doc when picking up #8 (SGLang) or #9 (generic observability facts) —
 | Concept | vLLM | SGLang metric | TGI (proposed) | Category |
 |---|---|---|---|---|
 | Time per output token, p95 | `obs.tpot.p95Ms` | `sglang_time_per_output_token_seconds` | `obs.tgi.interTokenLatencyMs` | Generic — blocked on #9 |
-| End-to-end latency p95/p99 | `obs.requestLatency.p95Ms/p99Ms` | `sglang_e2e_request_latency_seconds` | `obs.tgi.e2eLatencyP50/95/99Ms` | Generic — blocked on #9 |
+| End-to-end latency p95/p99 | `obs.requestLatency.p95Ms/p99Ms`: requests that finished in the scrape window. LOW confidence when fewer than 20 (p95) or 100 (p99) finished | `sglang_e2e_request_latency_seconds` | `obs.tgi.e2eLatencyP50/95/99Ms` | Generic — blocked on #9 |
 | Throughput (tokens/sec) | `obs.tps.avg` | `sglang_gen_throughput` | `obs.tgi.tokensPerSec` | Generic — blocked on #9 |
 | Effective batch size | `obs.effectiveBatch.p95` | `sglang_num_running_reqs` (proxy) | `obs.tgi.batchCurrentSize` | Generic — blocked on #9 |
-| Requests per second | `obs.rps.avg`: measured rate of `vllm:request_success_total` over the ~5 s scrape window (requests/s). Left out when no rate can be measured, or when no request finished in the window while some were in flight (long requests); LOW confidence when fewer than 5 finished. First pod only, so about one replica's rate. Not concurrency (see `obs.vllm.requestsRunning/Waiting`) | derivable from request counters | `obs.tgi.requestsTotal` (counter) | Generic — blocked on #9 |
+| Requests per second | `obs.rps.avg`: measured rate of `vllm:request_success_total` over the scrape window (requests/s; 5 s by default, `--metrics-window`). Left out when no rate can be measured, or when no request finished in the window while some were in flight (long requests); LOW confidence when fewer than 5 finished. First pod only, so about one replica's rate. Not concurrency (see `obs.vllm.requestsRunning/Waiting`) | derivable from request counters | `obs.tgi.requestsTotal` (counter) | Generic — blocked on #9 |
 | Time to first token (TTFT) | not in current schema | `sglang_time_to_first_token_seconds` (direct) | derivable, not direct | **Not a fact at all yet** — 7th generic candidate, folded into #9 |
 
 ## Observability — Cache & Queue (genuinely runtime-specific)
