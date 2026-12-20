@@ -45,6 +45,11 @@ jobs:
       - name: Run unit tests
         run: poetry run pytest tests/unit/ -v
 
+  e2e:
+    uses: ./.github/workflows/e2e.yml
+    with:
+      ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
   build-and-push:
     needs: test
     runs-on: ubuntu-latest
