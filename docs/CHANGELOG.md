@@ -9,9 +9,11 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 ## [Unreleased]
 
 ### Added
+- `--metrics-window SECONDS` (or `PIQC_METRICS_WINDOW`, or `metricsWindow` in the helm chart) sets the time between the two `/metrics` scrapes that rates and latency percentiles cover. The default stays 5 s, which is too short when requests take minutes: only 1 or 2 finish in the window. (#97)
 - Workloads that share a GPU without an `nvidia.com/gpu` request get the DCGM activity of the whole GPU as `node.gpu.smActivePct`, `node.gpu.tensorActivePct` and `node.gpu.dramActivePct` (`runtimeState.nodeDcgm` in YAML/JSON). It includes the load of every pod on that GPU, so it isn't sent as `obs.gpu.*`. Only on nodes with one GPU: with several, nothing says which one the pod uses. The exporter's default metrics file has tensor and DRAM activity but not SM activity, which has to be enabled there. (#99)
 
 ### Changed
+- `obs.requestLatency.p95Ms` has LOW confidence when fewer than 20 requests finished in the window, and `p99Ms` when fewer than 100. (#97)
 - Deployments that use a GPU without an `nvidia.com/gpu` request (shared GPU) say so in the table: `N/A*` with the reason below it, and the GPU model from the node's `nvidia.com/gpu.product` label. The cost summary says they aren't included. YAML and JSON output have `resources.gpuWithoutRequest` and `nodeGpuType`; the facts bundle (`piqc-facts.json`, `--push-url`) doesn't carry them yet. (#96)
 
 ### Fixed

@@ -13,6 +13,7 @@ import click
 from rich.console import Console
 
 from piqc import __version__
+from piqc.collectors.vllm_api_client import SCRAPE_INTERVAL_SECONDS
 from piqc.core.k8s_client import K8sClient
 from piqc.core.modes import ExecutionContext
 from piqc.core.orchestrator import ScanOrchestrator
@@ -234,6 +235,17 @@ def main() -> None:
     help="Collect runtime metrics via vLLM API. Default: enabled",
 )
 @click.option(
+    "--metrics-window",
+    type=click.IntRange(min=1, max=3600),
+    default=int(SCRAPE_INTERVAL_SECONDS),
+    show_default=True,
+    metavar="SECONDS",
+    envvar="PIQC_METRICS_WINDOW",
+    help="Seconds between the two /metrics scrapes that rates and latency percentiles "
+    "cover. Use a longer window (e.g. 60) when requests take longer than a few seconds. "
+    "Each deployment's scan waits this long. Env: PIQC_METRICS_WINDOW.",
+)
+@click.option(
     "--mode",
     type=click.Choice(["auto", "remote", "incluster", "dry-run"]),
     default="auto",
@@ -303,6 +315,7 @@ def scan(
     debug: bool,
     combined: bool,
     collect_runtime: bool,
+    metrics_window: int,
     mode: str,
     output_piqc: bool,
     gpu_cost: Optional[float],
@@ -401,6 +414,7 @@ def scan(
         enable_coverage=coverage,
         workers=workers,
         timeout=timeout,
+        metrics_window=metrics_window,
     )
     
     # Log mode if not auto

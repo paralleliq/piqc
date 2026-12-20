@@ -567,6 +567,7 @@ poetry run piqc scan --namespace inference \
 \texttt{--gpu-cost DOLLARS} & Override GPU cost in \$/GPU/hr \\
 \texttt{--node-cost DOLLARS} & Override cost for unallocated node GPUs \\
 \texttt{--collect-runtime / --no-collect-runtime} & Runtime metrics via vLLM API (default: on) \\
+\texttt{--metrics-window SECONDS} & Time window for rates and latency percentiles (default: 5) \\
 \texttt{--no-exec} & Never exec into pods (no GPU or CPU metrics) \\
 \texttt{--verbose, -v} & Enable verbose logging \\
 \texttt{--debug} & Enable debug trace logging \\
