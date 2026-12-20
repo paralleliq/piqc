@@ -10,6 +10,7 @@ import sys
 from typing import Optional
 
 import click
+import requests
 from rich.console import Console
 
 from piqc import __version__
@@ -22,6 +23,7 @@ from piqc.generators.piqc_generator import PIQCGenerator
 from piqc.generators.table_generator import TableGenerator, format_duration
 from piqc.generators.yaml_generator import YAMLGenerator
 from piqc.models.coverage import CoverageReport
+from piqc.pricing import LivePrices, fetch_live_prices
 from piqc.utils.exceptions import (
     KubernetesConnectionError,
     RBACPermissionError,
@@ -272,6 +274,14 @@ def main() -> None:
     help="Override cost in $/GPU/hr for unallocated nodes. Defaults to --gpu-cost if set.",
 )
 @click.option(
+    "--live-prices",
+    is_flag=True,
+    default=False,
+    help="Use today's GPU prices (on-demand and spot) instead of the built-in table. "
+    "Downloads the United Compute price list from GitHub; sends nothing about your "
+    "cluster. Only the table output shows costs. --gpu-cost still wins.",
+)
+@click.option(
     "--contribute-benchmarks",
     is_flag=True,
     default=False,
@@ -320,6 +330,7 @@ def scan(
     output_piqc: bool,
     gpu_cost: Optional[float],
     node_cost: Optional[float],
+    live_prices: bool,
     contribute_benchmarks: bool,
     push_url: Optional[str],
     cluster_id: Optional[str],
@@ -406,6 +417,14 @@ def scan(
     
     exec_context = ExecutionContext.detect(None if mode == "auto" else mode)
 
+    prices: Optional[LivePrices] = None
+    if live_prices and gpu_cost is None:
+        try:
+            prices = fetch_live_prices(timeout=timeout)
+        except (requests.RequestException, ValueError) as e:
+            print_warning(f"Live GPU prices unavailable, using built-in prices: {e}")
+    prices_updated_at = prices.updated_at if prices else None
+
     # Initialize orchestrator
     orchestrator = ScanOrchestrator(
         k8s_client=k8s_client,
@@ -414,6 +433,7 @@ def scan(
         enable_coverage=coverage,
         workers=workers,
         timeout=timeout,
+        prices=prices,
         metrics_window=metrics_window,
     )
     
@@ -483,10 +503,16 @@ def scan(
             )
             console.print()
 
+        if live_prices and result.modelspecs and output_format != "table":
+            print_info(
+                f"--live-prices has no effect with --format {output_format}: "
+                "costs are only in the table output"
+            )
+
         # yaml/json write only modelspec files, so show the idle capacity here.
         if not result.modelspecs and output_format != "table":
             print_info("No inference deployments found.")
-            TableGenerator(console).print_waste_summary(
+            TableGenerator(console, prices_updated_at).print_waste_summary(
                 [], gpu_cost, result.unallocated_nodes, node_cost,
                 result.fragmented_nodes, result.pending_gpu_pods,
                 result.workload_placements,
@@ -494,7 +520,7 @@ def scan(
 
         if output_format == "table":
             # Table output to console
-            table_gen = TableGenerator(console)
+            table_gen = TableGenerator(console, prices_updated_at)
             table_gen.generate_summary_table(
                 result.modelspecs,
                 gpu_cost_override=gpu_cost,

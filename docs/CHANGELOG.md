@@ -9,6 +9,7 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 ## [Unreleased]
 
 ### Added
+- `--live-prices` uses today's GPU prices, on-demand and spot, from the [United Compute GPU Price Tracker](https://unitedcompute.ai/gpu-price-tracker) (CC BY 4.0) instead of the built-in table. Spot nodes get the spot price of their instance instead of the on-demand rate as an upper bound. Off by default because it downloads a file from GitHub; without a match or a connection the built-in prices are used and the output says so. (#94)
 - `--metrics-window SECONDS` (or `PIQC_METRICS_WINDOW`, or `metricsWindow` in the helm chart) sets the time between the two `/metrics` scrapes that rates and latency percentiles cover. The default stays 5 s, which is too short when requests take minutes: only 1 or 2 finish in the window. (#97)
 - Workloads that share a GPU without an `nvidia.com/gpu` request get the DCGM activity of the whole GPU as `node.gpu.smActivePct`, `node.gpu.tensorActivePct` and `node.gpu.dramActivePct` (`runtimeState.nodeDcgm` in YAML/JSON). It includes the load of every pod on that GPU, so it isn't sent as `obs.gpu.*`. Only on nodes with one GPU: with several, nothing says which one the pod uses. The exporter's default metrics file has tensor and DRAM activity but not SM activity, which has to be enabled there. (#99)
 
