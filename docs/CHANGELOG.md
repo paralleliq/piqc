@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/) and the [Keep
 
 ## [Unreleased]
 
+### Changed
+- Deployments that use a GPU without an `nvidia.com/gpu` request (shared GPU) say so in the table: `N/A*` with the reason below it, and the GPU model from the node's `nvidia.com/gpu.product` label. The cost summary says they aren't included. YAML and JSON output have `resources.gpuWithoutRequest` and `nodeGpuType`; the facts bundle (`piqc-facts.json`, `--push-url`) doesn't carry them yet. (#96)
+
 ### Fixed
 - DCGM facts are read again from dcgm-exporter 4.9.0 and later, which renamed the profiling metrics (e.g. `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` is now `DCGM_FI_PROF_TENSOR_UTIL_RATIO`). piqc only knew the old names and reported nothing. Both are read. (#99)
 - The Prometheus coverage check finds ServiceMonitors again. It called a Kubernetes client method that doesn't exist in the pinned version (30.1.0), and the error was swallowed, so every cluster reported "vLLM → Prometheus: 0/N matched". (#95)
