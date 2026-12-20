@@ -6,7 +6,12 @@ on:
       - "v*"
 
 jobs:
+  e2e:
+    uses: ./.github/workflows/e2e.yml
+
+  # Nothing reaches PyPI unless the end-to-end test passed on this tag
   build-and-publish:
+    needs: e2e
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
