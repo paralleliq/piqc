@@ -1275,6 +1275,18 @@ class PIQCGenerator:
                 observed_at=self._timestamp,
             )
 
+        # k8s.priorityClassName / k8s.preemptionPolicy — as the pod spec
+        # has them; absent when no priority class applies.
+        snapshot = spec.kubernetes.pod_spec_snapshot or {}
+        for field in ("priorityClassName", "preemptionPolicy"):
+            if snapshot.get(field):
+                facts[f"k8s.{field}"] = FactValue(
+                    value=snapshot[field],
+                    source=Source(type=SourceType.K8S_API, method="pod_spec"),
+                    data_confidence=Confidence.HIGH,
+                    observed_at=self._timestamp,
+                )
+
         # k8s.ageHours — workload age, derived from pod creation timestamp.
         # Already collected for the CLI "Age" column; surfaced as a fact so
         # idle/forgotten-workload detection can use it too.

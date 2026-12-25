@@ -42,6 +42,7 @@ Use this doc when picking up #8 (SGLang) or #9 (generic observability facts) —
 | GPU util/mem/temp/power (observed) | `obs.gpu.utilAvgPct`, `obs.gpu.memUtilAvgPct`, `obs.gpu.temperatureC`, `obs.gpu.powerDrawW` |
 | Activity of a shared GPU | `node.gpu.smActivePct`, `node.gpu.tensorActivePct`, `node.gpu.dramActivePct`: DCGM figures for the node's whole GPU, sent when the workload uses it without an `nvidia.com/gpu` request. They cover every pod on that GPU, so don't read them as this workload's own (that is `obs.gpu.*`) |
 | K8s replicas/CPU/memory/age | `k8s.replicas`, `k8s.cpuRequest`, `k8s.memoryRequest`, `k8s.ageHours` |
+| K8s pod priority | `k8s.priorityClassName`, `k8s.preemptionPolicy` |
 | Endpoint port, autoscaling | `endpoint.httpPort`, `autoscaling.enabled`, `autoscaling.metricType` |
 
 ## Observability — Latency & Throughput

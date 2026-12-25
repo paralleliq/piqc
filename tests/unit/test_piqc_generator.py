@@ -661,6 +661,35 @@ class TestExtendedFacts:
             facts = data["objects"][0]["facts"]
             assert facts["k8s.replicas"]["value"] == 1
 
+    @pytest.mark.parametrize(
+        "snapshot, expected",
+        [
+            (
+                {"priorityClassName": "serving", "preemptionPolicy": "Never"},
+                {"k8s.priorityClassName": "serving", "k8s.preemptionPolicy": "Never"},
+            ),
+            ({}, {}),
+        ],
+    )
+    def test_extract_pod_priority(self, snapshot, expected) -> None:
+        """Priority facts come from the pod spec, and only when it has them."""
+        generator = PIQCGenerator()
+        modelspec = create_test_modelspec()
+        modelspec.kubernetes.pod_spec_snapshot = snapshot
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = generator.generate([modelspec], tmpdir)
+
+            with open(output_file) as f:
+                facts = json.load(f)["objects"][0]["facts"]
+
+        found = {
+            key: facts[key]["value"]
+            for key in ("k8s.priorityClassName", "k8s.preemptionPolicy")
+            if key in facts
+        }
+        assert found == expected
+
     def test_extract_endpoint_http_port(self) -> None:
         """Test endpoint.httpPort extended fact."""
         generator = PIQCGenerator()
